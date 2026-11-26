@@ -8,12 +8,19 @@ export class MetricsService {
   readonly registry = new Registry();
   readonly reservations: Counter<'result'>;
   readonly reserveDuration: Histogram<string>;
+  readonly treasury: Counter<'topic' | 'result'>;
 
   constructor() {
     this.reservations = new Counter({
       name: 'capacity_reservations_total',
       help: 'Reserve attempts by result',
       labelNames: ['result'],
+      registers: [this.registry],
+    });
+    this.treasury = new Counter({
+      name: 'capacity_treasury_messages_total',
+      help: 'Treasury messages by topic and result',
+      labelNames: ['topic', 'result'],
       registers: [this.registry],
     });
     this.reserveDuration = new Histogram({

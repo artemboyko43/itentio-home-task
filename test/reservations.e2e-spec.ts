@@ -11,6 +11,7 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { mintDevToken } from '../src/common/auth/mint-dev-token';
 
 loadDotenv({ quiet: true });
+process.env.KAFKA_ENABLED = 'false';
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {

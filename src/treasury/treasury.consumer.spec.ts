@@ -1,0 +1,97 @@
+import { MetricsService } from '../metrics/metrics.service';
+import type { DlqMessage } from './dlq-publisher';
+import { TreasuryConsumer } from './treasury.consumer';
+import { TreasuryHandler } from './treasury-handler';
+import { TreasuryMessageError } from './treasury-message.error';
+
+const topic = 'treasury.capacity.updates';
+const eventId = '3b1f0a2c-1111-4222-8333-444455556666';
+
+describe('TreasuryConsumer', () => {
+  it('publishes a non-retryable message to the DLQ and resolves', async () => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          new TreasuryMessageError(
+            'CURRENCY_MISMATCH',
+            'Program currency is USD.',
+            eventId,
+          ),
+        ),
+      markFailed: jest.fn().mockResolvedValue(undefined),
+    };
+    const published: DlqMessage[] = [];
+    const dlq = {
+      publish: jest.fn((message: DlqMessage) => {
+        published.push(message);
+        return Promise.resolve();
+      }),
+    };
+    const metrics = new MetricsService();
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      metrics,
+    );
+    const value = Buffer.from(
+      JSON.stringify({
+        eventId,
+        schemaVersion: 1,
+        sequence: '2',
+        programId: '0f3c1c2e-7b2a-4e3a-9c1d-6b5a8e2f4d10',
+        payload: { currency: 'EUR' },
+      }),
+    );
+
+    await expect(
+      consumer.onMessage(topic, value, null),
+    ).resolves.toBeUndefined();
+
+    expect(handler.handle).toHaveBeenCalledTimes(1);
+    expect(handler.markFailed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventId,
+        topic,
+        error: 'Program currency is USD.',
+      }),
+    );
+    expect(published).toHaveLength(1);
+    expect(published[0]).toMatchObject({
+      value,
+      headers: {
+        'x-error-code': 'CURRENCY_MISMATCH',
+        'x-error-message': 'Program currency is USD.',
+        'x-original-topic': topic,
+      },
+    });
+    expect(await metrics.registry.metrics()).toContain('result="dlq"');
+  });
+
+  it('publishes unparseable JSON without an inbox row', async () => {
+    const handler = {
+      handle: jest.fn(),
+      markFailed: jest.fn(),
+    };
+    const dlq = { publish: jest.fn().mockResolvedValue(undefined) };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      new MetricsService(),
+    );
+
+    await expect(
+      consumer.onMessage(topic, Buffer.from('{'), null),
+    ).resolves.toBeUndefined();
+
+    expect(handler.handle).not.toHaveBeenCalled();
+    expect(handler.markFailed).not.toHaveBeenCalled();
+    expect(dlq.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'x-error-code': 'INVALID_JSON',
+        }) as unknown,
+      }),
+    );
+  });
+});

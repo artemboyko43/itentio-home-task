@@ -1,0 +1,293 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+} from '@nestjs/common';
+import { type Consumer, Kafka } from 'kafkajs';
+import { Prisma } from '@prisma/client';
+import { DomainException } from '../common/errors/domain.exception';
+import { loadEnv, type Env } from '../config/env';
+import { MetricsService } from '../metrics/metrics.service';
+import { DLQ_PUBLISHER, type DlqPublisher } from './dlq-publisher';
+import { readEventId } from './limit-update';
+import { TreasuryHandler } from './treasury-handler';
+import { TreasuryMessageError } from './treasury-message.error';
+import type { KafkaReadiness } from './kafka-readiness';
+
+const RETRY_DELAYS_MS = [50, 200, 500];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+@Injectable()
+export class TreasuryConsumer
+  implements OnModuleInit, OnModuleDestroy, KafkaReadiness
+{
+  private readonly logger = new Logger(TreasuryConsumer.name);
+  private readonly env: Env = loadEnv();
+  private consumer: Consumer | undefined;
+  private ready = false;
+  private stopped = false;
+
+  constructor(
+    private readonly handler: TreasuryHandler,
+    @Inject(DLQ_PUBLISHER) private readonly dlq: DlqPublisher,
+    private readonly metrics: MetricsService,
+  ) {}
+
+  get enabled(): boolean {
+    return this.env.KAFKA_ENABLED;
+  }
+
+  isReady(): boolean {
+    return this.ready;
+  }
+
+  async onModuleInit(): Promise<void> {
+    if (
+      !this.env.KAFKA_ENABLED ||
+      !this.env.KAFKA_BROKERS ||
+      !this.env.KAFKA_CLIENT_ID ||
+      !this.env.KAFKA_GROUP_ID ||
+      !this.env.KAFKA_CAPACITY_UPDATE_TOPIC
+    ) {
+      return;
+    }
+    const kafka = new Kafka({
+      clientId: this.env.KAFKA_CLIENT_ID,
+      brokers: this.env.KAFKA_BROKERS.split(','),
+      retry: { retries: 3 },
+    });
+    this.consumer = kafka.consumer({ groupId: this.env.KAFKA_GROUP_ID });
+    const consumer = this.consumer;
+    consumer.on(consumer.events.GROUP_JOIN, () => {
+      this.ready = true;
+    });
+    consumer.on(consumer.events.DISCONNECT, () => {
+      this.ready = false;
+    });
+    consumer.on(consumer.events.CRASH, () => {
+      this.ready = false;
+    });
+    try {
+      await consumer.connect();
+      await consumer.subscribe({
+        topic: this.env.KAFKA_CAPACITY_UPDATE_TOPIC,
+        fromBeginning: true,
+      });
+      await consumer.run({
+        eachMessage: async ({ topic, message }) => {
+          await this.onMessage(
+            topic,
+            message.value,
+            message.key ? message.key.toString('utf8') : null,
+          );
+        },
+      });
+    } catch (error) {
+      this.ready = false;
+      const message =
+        error instanceof Error ? error.message : 'kafka unreachable';
+      this.logger.error(message);
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.stopped = true;
+    await this.consumer?.disconnect();
+  }
+
+  async onMessage(
+    topic: string,
+    value: Buffer | null,
+    key: string | null,
+  ): Promise<void> {
+    const raw = value ?? Buffer.alloc(0);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString('utf8')) as unknown;
+    } catch (error) {
+      await this.publishDlq(topic, raw, key, 'INVALID_JSON', error);
+      this.log({ topic, outcome: 'dlq', key });
+      return;
+    }
+
+    const eventId = readEventId(parsed);
+    const programId = readUuid(parsed, 'programId');
+    const sequence = readSequence(parsed);
+    try {
+      const outcome = await this.attempt(() =>
+        this.handler.handle(parsed, topic),
+      );
+      if (outcome !== 'duplicate') {
+        this.metrics.treasury.inc({
+          topic,
+          result: outcome === 'stale' ? 'stale' : 'applied',
+        });
+      }
+      this.log({
+        eventId,
+        programId,
+        sequence: sequence?.toString(),
+        topic,
+        outcome,
+      });
+    } catch (error) {
+      const retryable = isRetryableTreasuryError(error);
+      const code = retryable
+        ? 'RETRY_EXHAUSTED'
+        : error instanceof TreasuryMessageError
+          ? error.code
+          : 'INTERNAL';
+      const failedEventId =
+        error instanceof TreasuryMessageError
+          ? (error.eventId ?? eventId)
+          : eventId;
+      if (!retryable && failedEventId) {
+        try {
+          await this.handler.markFailed({
+            eventId: failedEventId,
+            topic,
+            programId,
+            sequence,
+            payload: jsonPayload(parsed),
+            error: messageOf(error),
+          });
+        } catch (inboxError) {
+          const inboxMessage =
+            inboxError instanceof Error
+              ? inboxError.message
+              : 'inbox write failed';
+          this.logger.error(inboxMessage);
+        }
+      }
+      await this.publishDlq(topic, raw, programId ?? key, code, error);
+      this.log({
+        eventId: failedEventId,
+        programId,
+        sequence: sequence?.toString(),
+        topic,
+        outcome: 'dlq',
+      });
+    }
+  }
+
+  private async attempt<T>(work: () => Promise<T>): Promise<T> {
+    let last: unknown;
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        return await work();
+      } catch (error) {
+        last = error;
+        const delay = RETRY_DELAYS_MS[attempt];
+        if (
+          !isRetryableTreasuryError(error) ||
+          delay === undefined ||
+          this.stopped
+        ) {
+          throw error;
+        }
+        await sleep(delay);
+      }
+    }
+    throw last;
+  }
+
+  private async publishDlq(
+    topic: string,
+    value: Buffer,
+    key: string | null,
+    code: string,
+    error: unknown,
+  ): Promise<void> {
+    await this.dlq.publish({
+      key,
+      value,
+      headers: {
+        'x-error-code': code,
+        'x-error-message': messageOf(error).slice(0, 500),
+        'x-original-topic': topic,
+      },
+    });
+    this.metrics.treasury.inc({ topic, result: 'dlq' });
+  }
+
+  private log(fields: Record<string, unknown>): void {
+    this.logger.log(JSON.stringify(fields));
+  }
+}
+
+export function isRetryableTreasuryError(error: unknown): boolean {
+  if (
+    error instanceof TreasuryMessageError ||
+    error instanceof DomainException
+  ) {
+    return false;
+  }
+  const code = errorCode(error);
+  if (
+    code === '40P01' ||
+    code === '40001' ||
+    code === 'P2034' ||
+    code === 'P1001' ||
+    code === 'P1002' ||
+    code === 'P1017' ||
+    code === 'P2024'
+  ) {
+    return true;
+  }
+  return (
+    error instanceof Error &&
+    /timeout|ECONNREFUSED|ECONNRESET|Connection/i.test(error.message)
+  );
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object' || !('code' in error)) {
+    return undefined;
+  }
+  return typeof error.code === 'string' ? error.code : undefined;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'Treasury message failed';
+}
+
+function readUuid(value: unknown, field: string): string | undefined {
+  if (!value || typeof value !== 'object' || !(field in value)) {
+    return undefined;
+  }
+  const found = value[field as keyof typeof value];
+  return typeof found === 'string' && UUID.test(found) ? found : undefined;
+}
+
+function readSequence(value: unknown): bigint | undefined {
+  if (!value || typeof value !== 'object' || !('sequence' in value)) {
+    return undefined;
+  }
+  const sequence = value.sequence;
+  if (typeof sequence !== 'string' || !/^[0-9]+$/.test(sequence)) {
+    return undefined;
+  }
+  return BigInt(sequence);
+}
+
+function jsonPayload(value: unknown): Prisma.InputJsonValue {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+  if (
+    !('payload' in value) ||
+    !value.payload ||
+    typeof value.payload !== 'object'
+  ) {
+    return {};
+  }
+  return value.payload;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}

@@ -7,6 +7,7 @@ import { CapacityAccountService } from '../../capacity/capacity-account.service'
 import { DomainException } from '../errors/domain.exception';
 import { HealthController } from '../../health/health.controller';
 import { PrismaService } from '../../prisma/prisma.service';
+import { KAFKA_READINESS } from '../../treasury/kafka-readiness';
 import { ProgramsController } from '../../programs/programs.controller';
 import { mintDevToken } from './mint-dev-token';
 import { AuthModule } from './auth.module';
@@ -45,6 +46,10 @@ describe('JWT auth', () => {
       providers: [
         { provide: PrismaService, useValue: prisma },
         { provide: CapacityAccountService, useValue: accounts },
+        {
+          provide: KAFKA_READINESS,
+          useValue: { enabled: false, isReady: () => false },
+        },
       ],
     }).compile();
     app = moduleRef.createNestApplication();

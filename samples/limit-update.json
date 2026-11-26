@@ -1,0 +1,12 @@
+{
+  "eventId": "3b1f0a2c-1111-4222-8333-444455556666",
+  "schemaVersion": 1,
+  "sequence": "1",
+  "occurredAt": "2026-11-26T10:00:00.000Z",
+  "programId": "00000000-0000-4000-8000-000000000001",
+  "payload": {
+    "currency": "USD",
+    "creditLimitMinor": "1200000000",
+    "status": "ACTIVE"
+  }
+}

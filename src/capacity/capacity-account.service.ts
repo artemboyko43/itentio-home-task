@@ -14,6 +14,7 @@ import {
 } from '../fx/fx-rate.provider';
 import { MetricsService, type ReserveResult } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { TreasuryMessageError } from '../treasury/treasury-message.error';
 import {
   presentReservation,
   type QuoteView,
@@ -71,8 +72,22 @@ type LockedProgram = {
   creditLimitMinor: bigint | number | string;
   reservedMinor: bigint | number | string;
   status: 'ACTIVE' | 'SUSPENDED';
+  limitSequence: bigint | number | string;
   version: number | string;
 };
+
+export type ApplyLimitUpdate = {
+  eventId: string;
+  topic: string;
+  sequence: bigint;
+  programId: string;
+  currency: string;
+  creditLimitMinor: bigint;
+  status: 'ACTIVE' | 'SUSPENDED';
+  payload: Prisma.InputJsonValue;
+};
+
+export type LimitUpdateOutcome = 'applied' | 'stale' | 'duplicate';
 
 @Injectable()
 export class CapacityAccountService {
@@ -555,6 +570,137 @@ export class CapacityAccountService {
       },
     );
   }
+
+  async applyLimitUpdate(input: ApplyLimitUpdate): Promise<LimitUpdateOutcome> {
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.writeLimitUpdate(input, true);
+      } catch (error) {
+        if (error instanceof TreasuryMessageError) {
+          throw error;
+        }
+        if (isProgramConflict(error)) {
+          try {
+            return await this.writeLimitUpdate(input, false);
+          } catch (retryError) {
+            if (isInboxConflict(retryError)) {
+              return 'duplicate';
+            }
+            if (isRetryable(retryError) && attempt < 2) {
+              last = retryError;
+              continue;
+            }
+            throw retryError;
+          }
+        }
+        if (isInboxConflict(error)) {
+          return 'duplicate';
+        }
+        if (isRetryable(error) && attempt < 2) {
+          last = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw last;
+  }
+
+  private async writeLimitUpdate(
+    input: ApplyLimitUpdate,
+    createIfMissing: boolean,
+  ): Promise<LimitUpdateOutcome> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const seen = await tx.inboxMessage.findUnique({
+          where: { eventId: input.eventId },
+        });
+        if (seen) {
+          return 'duplicate';
+        }
+        if (createIfMissing) {
+          const found = await tx.program.findUnique({
+            where: { id: input.programId },
+          });
+          if (!found) {
+            await tx.program.create({
+              data: {
+                id: input.programId,
+                name: `Treasury ${input.programId}`,
+                currency: input.currency,
+                creditLimitMinor: 0n,
+              },
+            });
+          }
+        }
+
+        const locked = await lockProgram(tx, input.programId);
+        if (locked.currency !== input.currency) {
+          throw new TreasuryMessageError(
+            'CURRENCY_MISMATCH',
+            `Program ${input.programId} currency is ${locked.currency}.`,
+            input.eventId,
+          );
+        }
+
+        const processedAt = this.clock();
+        if (input.sequence <= asMinor(locked.limitSequence)) {
+          await tx.inboxMessage.create({
+            data: inboxData(input, 'IGNORED_STALE', processedAt),
+          });
+          return 'stale';
+        }
+
+        const creditLimitMinor = asMinor(locked.creditLimitMinor);
+        const reservedMinor = asMinor(locked.reservedMinor);
+        const changed =
+          creditLimitMinor !== input.creditLimitMinor ||
+          locked.status !== input.status;
+        const updated = await tx.program.updateMany({
+          where: { id: locked.id, version: Number(locked.version) },
+          data: {
+            creditLimitMinor: input.creditLimitMinor,
+            status: input.status,
+            limitSequence: input.sequence,
+            version: { increment: 1 },
+          },
+        });
+        if (updated.count !== 1) {
+          throw new VersionMismatchError();
+        }
+        if (changed) {
+          await tx.capacityLedgerEntry.create({
+            data: {
+              id: randomUUID(),
+              programId: locked.id,
+              type: 'LIMIT_SET',
+              reservedDeltaMinor: 0n,
+              reservedAfterMinor: reservedMinor,
+              limitAfterMinor: input.creditLimitMinor,
+              actorSubject: 'treasury',
+              correlationId: input.eventId,
+              metadata: {
+                previousCreditLimitMinor: formatMinor(creditLimitMinor),
+                creditLimitMinor: formatMinor(input.creditLimitMinor),
+                previousStatus: locked.status,
+                status: input.status,
+              },
+            },
+          });
+        }
+        await tx.inboxMessage.create({
+          data: inboxData(input, 'APPLIED', processedAt),
+        });
+        return 'applied';
+      },
+      {
+        timeout: 20_000,
+        maxWait: 5_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  }
 }
 
 class VersionMismatchError extends Error {
@@ -609,6 +755,7 @@ async function lockProgram(
            credit_limit_minor AS "creditLimitMinor",
            reserved_minor AS "reservedMinor",
            status,
+           limit_sequence AS "limitSequence",
            version
     FROM programs
     WHERE id = CAST(${programId} AS uuid)
@@ -713,12 +860,29 @@ function insufficient(
   );
 }
 
-function uniqueKind(error: unknown): 'idempotency' | 'invoice' | undefined {
+function inboxData(
+  input: ApplyLimitUpdate,
+  status: 'APPLIED' | 'IGNORED_STALE',
+  processedAt: Date,
+): Prisma.InboxMessageUncheckedCreateInput {
+  return {
+    eventId: input.eventId,
+    topic: input.topic,
+    eventType: 'LIMIT_UPDATE',
+    sequence: input.sequence,
+    programId: input.programId,
+    status,
+    payload: input.payload,
+    processedAt,
+  };
+}
+
+function uniqueModel(error: unknown): string {
   if (
     !(error instanceof Prisma.PrismaClientKnownRequestError) ||
     error.code !== 'P2002'
   ) {
-    return undefined;
+    return '';
   }
   const model =
     typeof error.meta?.modelName === 'string' ? error.meta.modelName : '';
@@ -730,7 +894,28 @@ function uniqueKind(error: unknown): 'idempotency' | 'invoice' | undefined {
     : typeof rawTarget === 'string'
       ? rawTarget
       : '';
-  const text = `${model} ${target}`;
+  return `${model} ${target}`;
+}
+
+function isProgramConflict(error: unknown): boolean {
+  const text = uniqueModel(error);
+  return text.includes('Program') && !text.includes('Reservation');
+}
+
+function isInboxConflict(error: unknown): boolean {
+  const text = uniqueModel(error);
+  return (
+    text.includes('Inbox') ||
+    text.includes('eventId') ||
+    text.includes('event_id')
+  );
+}
+
+function uniqueKind(error: unknown): 'idempotency' | 'invoice' | undefined {
+  const text = uniqueModel(error);
+  if (!text) {
+    return undefined;
+  }
   if (
     text.includes('Idempotency') ||
     text.includes('idempotency') ||
