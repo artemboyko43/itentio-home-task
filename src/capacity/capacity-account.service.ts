@@ -6,7 +6,7 @@ import { DomainException } from '../common/errors/domain.exception';
 import { INTERNAL_DETAIL } from '../common/errors/problem-details';
 import { decodeCursor, encodeCursor } from '../common/http/cursor';
 import { assertCurrency } from '../common/money/currency';
-import { formatMinor, formatRate } from '../common/money/money';
+import { formatMinor, formatRate, RATE_SCALE } from '../common/money/money';
 import {
   FX_RATE_PROVIDER,
   type FxQuote,
@@ -14,6 +14,12 @@ import {
 } from '../fx/fx-rate.provider';
 import { MetricsService, type ReserveResult } from '../metrics/metrics.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  reconcile,
+  resolveLimit,
+  type SnapshotReservation,
+  type SourceWrite,
+} from '../treasury/reconcile';
 import { TreasuryMessageError } from '../treasury/treasury-message.error';
 import {
   presentReservation,
@@ -73,6 +79,7 @@ type LockedProgram = {
   reservedMinor: bigint | number | string;
   status: 'ACTIVE' | 'SUSPENDED';
   limitSequence: bigint | number | string;
+  snapshotSequence: bigint | number | string;
   version: number | string;
 };
 
@@ -88,6 +95,20 @@ export type ApplyLimitUpdate = {
 };
 
 export type LimitUpdateOutcome = 'applied' | 'stale' | 'duplicate';
+
+export type ApplySnapshot = {
+  eventId: string;
+  topic: string;
+  sequence: bigint;
+  programId: string;
+  asOf: Date;
+  currency: string;
+  creditLimitMinor: bigint;
+  limitSequence: bigint;
+  status: 'ACTIVE' | 'SUSPENDED';
+  reservations: SnapshotReservation[];
+  payload: Prisma.InputJsonValue;
+};
 
 @Injectable()
 export class CapacityAccountService {
@@ -647,7 +668,12 @@ export class CapacityAccountService {
         const processedAt = this.clock();
         if (input.sequence <= asMinor(locked.limitSequence)) {
           await tx.inboxMessage.create({
-            data: inboxData(input, 'IGNORED_STALE', processedAt),
+            data: inboxData(
+              input,
+              'LIMIT_UPDATE',
+              'IGNORED_STALE',
+              processedAt,
+            ),
           });
           return 'stale';
         }
@@ -690,7 +716,7 @@ export class CapacityAccountService {
           });
         }
         await tx.inboxMessage.create({
-          data: inboxData(input, 'APPLIED', processedAt),
+          data: inboxData(input, 'LIMIT_UPDATE', 'APPLIED', processedAt),
         });
         return 'applied';
       },
@@ -700,6 +726,381 @@ export class CapacityAccountService {
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },
     );
+  }
+
+  async applySnapshot(input: ApplySnapshot): Promise<LimitUpdateOutcome> {
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.writeSnapshot(input, true);
+      } catch (error) {
+        if (error instanceof TreasuryMessageError) {
+          throw error;
+        }
+        if (isProgramConflict(error)) {
+          try {
+            return await this.writeSnapshot(input, false);
+          } catch (retryError) {
+            if (isInboxConflict(retryError)) {
+              return 'duplicate';
+            }
+            if (isRetryable(retryError) && attempt < 2) {
+              last = retryError;
+              continue;
+            }
+            throw retryError;
+          }
+        }
+        if (isInboxConflict(error)) {
+          return 'duplicate';
+        }
+        if (isRetryable(error) && attempt < 2) {
+          last = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw last;
+  }
+
+  private async writeSnapshot(
+    input: ApplySnapshot,
+    createIfMissing: boolean,
+  ): Promise<LimitUpdateOutcome> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const seen = await tx.inboxMessage.findUnique({
+          where: { eventId: input.eventId },
+        });
+        if (seen) {
+          return 'duplicate';
+        }
+        const existing = await tx.program.findUnique({
+          where: { id: input.programId },
+        });
+        if (existing && existing.currency !== input.currency) {
+          throw new TreasuryMessageError(
+            'CURRENCY_MISMATCH',
+            `Program ${input.programId} currency is ${existing.currency}.`,
+            input.eventId,
+          );
+        }
+        if (!existing && createIfMissing) {
+          await tx.program.create({
+            data: {
+              id: input.programId,
+              name: `Treasury ${input.programId}`,
+              currency: input.currency,
+              creditLimitMinor: 0n,
+            },
+          });
+        }
+
+        const locked = await lockProgram(tx, input.programId);
+        if (input.sequence <= asMinor(locked.snapshotSequence)) {
+          await tx.inboxMessage.create({
+            data: inboxData(
+              input,
+              'RECONCILIATION',
+              'IGNORED_STALE',
+              this.clock(),
+            ),
+          });
+          return 'stale';
+        }
+
+        const stored = await tx.reservation.findMany({
+          where: { programId: locked.id },
+        });
+        const byId = new Map(
+          stored.map((row) => [
+            row.id,
+            { id: row.id, programAmountMinor: row.programAmountMinor },
+          ]),
+        );
+        const operations = reconcile(
+          stored.map((row) => ({
+            id: row.id,
+            externalInvoiceId: row.externalInvoiceId,
+            status: row.status,
+            programAmountMinor: row.programAmountMinor,
+            reservedAt: row.reservedAt,
+            releasedAt: row.releasedAt,
+          })),
+          input.reservations,
+          input.asOf,
+        );
+        let running = stored
+          .filter((row) => row.status === 'ACTIVE')
+          .reduce((total, row) => total + row.programAmountMinor, 0n);
+
+        const currentLimit = asMinor(locked.creditLimitMinor);
+        const decision = resolveLimit(
+          {
+            sequence: asMinor(locked.limitSequence),
+            creditLimitMinor: currentLimit,
+            status: locked.status,
+          },
+          {
+            sequence: input.limitSequence,
+            creditLimitMinor: input.creditLimitMinor,
+            status: input.status,
+          },
+        );
+        const nextLimit =
+          decision.action === 'apply'
+            ? decision.creditLimitMinor
+            : currentLimit;
+        const nextStatus =
+          decision.action === 'apply' ? decision.status : locked.status;
+        const nextLimitSequence =
+          decision.action === 'apply'
+            ? decision.sequence
+            : asMinor(locked.limitSequence);
+
+        for (const operation of operations) {
+          running = await this.applyReservationOp(tx, {
+            operation,
+            byId,
+            running,
+            programId: locked.id,
+            programCurrency: locked.currency,
+            asOf: input.asOf,
+            eventId: input.eventId,
+            limitAfterMinor: nextLimit,
+          });
+        }
+
+        const limitChanged =
+          nextLimit !== currentLimit || nextStatus !== locked.status;
+        if (limitChanged) {
+          await tx.capacityLedgerEntry.create({
+            data: {
+              id: randomUUID(),
+              programId: locked.id,
+              type: 'LIMIT_SET',
+              reservedDeltaMinor: 0n,
+              reservedAfterMinor: running,
+              limitAfterMinor: nextLimit,
+              actorSubject: 'treasury',
+              correlationId: input.eventId,
+              metadata: {
+                previousCreditLimitMinor: formatMinor(currentLimit),
+                creditLimitMinor: formatMinor(nextLimit),
+                previousStatus: locked.status,
+                status: nextStatus,
+              },
+            },
+          });
+        }
+
+        const active = await tx.reservation.findMany({
+          where: { programId: locked.id, status: 'ACTIVE' },
+          select: { programAmountMinor: true },
+        });
+        const sum = active.reduce(
+          (total, row) => total + row.programAmountMinor,
+          0n,
+        );
+        if (sum !== running) {
+          throw new TreasuryMessageError(
+            'INTERNAL',
+            'Snapshot overlay did not match the reserved total.',
+            input.eventId,
+          );
+        }
+
+        const updated = await tx.program.updateMany({
+          where: { id: locked.id, version: Number(locked.version) },
+          data: {
+            creditLimitMinor: nextLimit,
+            status: nextStatus,
+            limitSequence: nextLimitSequence,
+            reservedMinor: running,
+            snapshotSequence: input.sequence,
+            snapshotAsOf: input.asOf,
+            version: { increment: 1 },
+          },
+        });
+        if (updated.count !== 1) {
+          throw new VersionMismatchError();
+        }
+        await tx.inboxMessage.create({
+          data: inboxData(input, 'RECONCILIATION', 'APPLIED', this.clock()),
+        });
+        return 'applied';
+      },
+      {
+        timeout: 20_000,
+        maxWait: 5_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  }
+
+  private async applyReservationOp(
+    tx: Prisma.TransactionClient,
+    input: {
+      operation: ReturnType<typeof reconcile>[number];
+      byId: Map<string, { id: string; programAmountMinor: bigint }>;
+      running: bigint;
+      programId: string;
+      programCurrency: string;
+      asOf: Date;
+      eventId: string;
+      limitAfterMinor: bigint;
+    },
+  ): Promise<bigint> {
+    const operation = input.operation;
+    if (operation.kind === 'insert') {
+      const source = treasurySource(
+        input.programCurrency,
+        operation.row.programAmountMinor,
+        operation.row.source,
+      );
+      const created = await tx.reservation.create({
+        data: {
+          id: randomUUID(),
+          programId: input.programId,
+          externalInvoiceId: operation.row.externalInvoiceId,
+          status: 'ACTIVE',
+          origin: 'TREASURY',
+          sourceAmountMinor: source.sourceAmountMinor,
+          sourceCurrency: source.sourceCurrency,
+          programAmountMinor: operation.row.programAmountMinor,
+          ...identityFx(input.asOf),
+          reservedAt: input.asOf,
+        },
+      });
+      const running = input.running + operation.row.programAmountMinor;
+      await this.writeSnapshotLedger(tx, {
+        programId: input.programId,
+        reservationId: created.id,
+        type: 'RESERVE',
+        delta: operation.row.programAmountMinor,
+        running,
+        limitAfterMinor: input.limitAfterMinor,
+        eventId: input.eventId,
+        metadata: {},
+      });
+      return running;
+    }
+
+    const current = input.byId.get(operation.id);
+    if (!current) {
+      throw new TreasuryMessageError(
+        'INTERNAL',
+        'Snapshot overlay did not match the reserved total.',
+        input.eventId,
+      );
+    }
+    if (operation.kind === 'release') {
+      await tx.reservation.update({
+        where: { id: current.id },
+        data: { status: 'RELEASED', releasedAt: input.asOf },
+      });
+      const running = input.running - current.programAmountMinor;
+      await this.writeSnapshotLedger(tx, {
+        programId: input.programId,
+        reservationId: current.id,
+        type: 'RELEASE',
+        delta: -current.programAmountMinor,
+        running,
+        limitAfterMinor: input.limitAfterMinor,
+        eventId: input.eventId,
+        metadata: {},
+      });
+      return running;
+    }
+    if (operation.kind === 'adjust') {
+      await tx.reservation.update({
+        where: { id: current.id },
+        data: {
+          programAmountMinor: operation.programAmountMinor,
+          ...sourceReplacement(operation.source, input.asOf),
+        },
+      });
+      const delta = operation.programAmountMinor - current.programAmountMinor;
+      const running = input.running + delta;
+      await this.writeSnapshotLedger(tx, {
+        programId: input.programId,
+        reservationId: current.id,
+        type: 'ADJUST',
+        delta,
+        running,
+        limitAfterMinor: input.limitAfterMinor,
+        eventId: input.eventId,
+        metadata: {
+          previousProgramAmountMinor: formatMinor(current.programAmountMinor),
+          programAmountMinor: formatMinor(operation.programAmountMinor),
+        },
+      });
+      return running;
+    }
+
+    const source = treasurySource(
+      input.programCurrency,
+      operation.programAmountMinor,
+      operation.source,
+    );
+    await tx.reservation.update({
+      where: { id: current.id },
+      data: {
+        status: 'ACTIVE',
+        programAmountMinor: operation.programAmountMinor,
+        reservedAt: input.asOf,
+        releasedAt: null,
+        ...(operation.source
+          ? {
+              sourceAmountMinor: source.sourceAmountMinor,
+              sourceCurrency: source.sourceCurrency,
+              ...identityFx(input.asOf),
+            }
+          : {}),
+      },
+    });
+    const running = input.running + operation.programAmountMinor;
+    await this.writeSnapshotLedger(tx, {
+      programId: input.programId,
+      reservationId: current.id,
+      type: 'RESERVE',
+      delta: operation.programAmountMinor,
+      running,
+      limitAfterMinor: input.limitAfterMinor,
+      eventId: input.eventId,
+      metadata: {},
+    });
+    return running;
+  }
+
+  private async writeSnapshotLedger(
+    tx: Prisma.TransactionClient,
+    input: {
+      programId: string;
+      reservationId: string;
+      type: 'RESERVE' | 'RELEASE' | 'ADJUST';
+      delta: bigint;
+      running: bigint;
+      limitAfterMinor: bigint;
+      eventId: string;
+      metadata: Prisma.InputJsonValue;
+    },
+  ): Promise<void> {
+    await tx.capacityLedgerEntry.create({
+      data: {
+        id: randomUUID(),
+        programId: input.programId,
+        reservationId: input.reservationId,
+        type: input.type,
+        reservedDeltaMinor: input.delta,
+        reservedAfterMinor: input.running,
+        limitAfterMinor: input.limitAfterMinor,
+        actorSubject: 'treasury',
+        correlationId: input.eventId,
+        metadata: input.metadata,
+      },
+    });
   }
 }
 
@@ -756,6 +1157,7 @@ async function lockProgram(
            reserved_minor AS "reservedMinor",
            status,
            limit_sequence AS "limitSequence",
+           snapshot_sequence AS "snapshotSequence",
            version
     FROM programs
     WHERE id = CAST(${programId} AS uuid)
@@ -860,15 +1262,65 @@ function insufficient(
   );
 }
 
+function identityFx(asOf: Date): {
+  fxNumerator: bigint;
+  fxDenominator: bigint;
+  fxAsOf: Date;
+} {
+  return {
+    fxNumerator: RATE_SCALE,
+    fxDenominator: RATE_SCALE,
+    fxAsOf: asOf,
+  };
+}
+
+function treasurySource(
+  programCurrency: string,
+  programAmountMinor: bigint,
+  source: SourceWrite | undefined,
+): { sourceAmountMinor: bigint; sourceCurrency: string } {
+  return {
+    sourceAmountMinor: source?.sourceAmountMinor ?? programAmountMinor,
+    sourceCurrency: source?.sourceCurrency ?? programCurrency,
+  };
+}
+
+function sourceReplacement(
+  source: SourceWrite | undefined,
+  asOf: Date,
+): {
+  sourceAmountMinor?: bigint;
+  sourceCurrency?: string;
+  fxNumerator?: bigint;
+  fxDenominator?: bigint;
+  fxAsOf?: Date;
+} {
+  if (!source) {
+    return {};
+  }
+  return {
+    sourceAmountMinor: source.sourceAmountMinor,
+    sourceCurrency: source.sourceCurrency,
+    ...identityFx(asOf),
+  };
+}
+
 function inboxData(
-  input: ApplyLimitUpdate,
+  input: {
+    eventId: string;
+    topic: string;
+    sequence: bigint;
+    programId: string;
+    payload: Prisma.InputJsonValue;
+  },
+  eventType: 'LIMIT_UPDATE' | 'RECONCILIATION',
   status: 'APPLIED' | 'IGNORED_STALE',
   processedAt: Date,
 ): Prisma.InboxMessageUncheckedCreateInput {
   return {
     eventId: input.eventId,
     topic: input.topic,
-    eventType: 'LIMIT_UPDATE',
+    eventType,
     sequence: input.sequence,
     programId: input.programId,
     status,

@@ -49,7 +49,8 @@ export class TreasuryConsumer
       !this.env.KAFKA_BROKERS ||
       !this.env.KAFKA_CLIENT_ID ||
       !this.env.KAFKA_GROUP_ID ||
-      !this.env.KAFKA_CAPACITY_UPDATE_TOPIC
+      !this.env.KAFKA_CAPACITY_UPDATE_TOPIC ||
+      !this.env.KAFKA_RECONCILIATION_TOPIC
     ) {
       return;
     }
@@ -72,7 +73,10 @@ export class TreasuryConsumer
     try {
       await consumer.connect();
       await consumer.subscribe({
-        topic: this.env.KAFKA_CAPACITY_UPDATE_TOPIC,
+        topics: [
+          this.env.KAFKA_CAPACITY_UPDATE_TOPIC,
+          this.env.KAFKA_RECONCILIATION_TOPIC,
+        ],
         fromBeginning: true,
       });
       await consumer.run({
@@ -115,6 +119,7 @@ export class TreasuryConsumer
     const eventId = readEventId(parsed);
     const programId = readUuid(parsed, 'programId');
     const sequence = readSequence(parsed);
+    const reservationCount = countReservations(parsed);
     try {
       const outcome = await this.attempt(() =>
         this.handler.handle(parsed, topic),
@@ -131,6 +136,7 @@ export class TreasuryConsumer
         sequence: sequence?.toString(),
         topic,
         outcome,
+        ...snapshotCount(reservationCount),
       });
     } catch (error) {
       const retryable = isRetryableTreasuryError(error);
@@ -168,6 +174,7 @@ export class TreasuryConsumer
         sequence: sequence?.toString(),
         topic,
         outcome: 'dlq',
+        ...snapshotCount(reservationCount),
       });
     }
   }
@@ -270,6 +277,27 @@ function readSequence(value: unknown): bigint | undefined {
     return undefined;
   }
   return BigInt(sequence);
+}
+
+function countReservations(value: unknown): number | undefined {
+  if (!value || typeof value !== 'object' || !('payload' in value)) {
+    return undefined;
+  }
+  const payload = value.payload;
+  if (!payload || typeof payload !== 'object' || !('reservations' in payload)) {
+    return undefined;
+  }
+  return Array.isArray(payload.reservations)
+    ? payload.reservations.length
+    : undefined;
+}
+
+function snapshotCount(
+  reservationCount: number | undefined,
+): { reservationCount: number } | Record<string, never> {
+  return reservationCount !== undefined && reservationCount > 20
+    ? { reservationCount }
+    : {};
 }
 
 function jsonPayload(value: unknown): Prisma.InputJsonValue {

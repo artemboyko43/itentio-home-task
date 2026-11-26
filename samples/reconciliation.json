@@ -1,0 +1,22 @@
+{
+  "eventId": "7c2a9b10-2222-4333-8444-555566667777",
+  "schemaVersion": 1,
+  "sequence": "1",
+  "occurredAt": "2026-11-26T12:00:00.000Z",
+  "programId": "00000000-0000-4000-8000-000000000001",
+  "payload": {
+    "asOf": "2026-11-26T10:00:00.000Z",
+    "currency": "USD",
+    "creditLimitMinor": "1000000000",
+    "limitSequence": "1",
+    "status": "ACTIVE",
+    "reservations": [
+      {
+        "externalInvoiceId": "INV-1",
+        "programAmountMinor": "25000000",
+        "sourceAmountMinor": "25000000",
+        "sourceCurrency": "USD"
+      }
+    ]
+  }
+}

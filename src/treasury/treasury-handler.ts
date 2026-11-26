@@ -4,8 +4,12 @@ import {
   CapacityAccountService,
   type LimitUpdateOutcome,
 } from '../capacity/capacity-account.service';
+import { loadEnv } from '../config/env';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseEnvelope, parseLimitPayload } from './limit-update';
+import { parseSnapshot } from './snapshot';
+
+export const RECONCILIATION_TOPIC = 'treasury.capacity.reconciliations';
 
 export type FailedLimitUpdate = {
   eventId: string;
@@ -18,6 +22,9 @@ export type FailedLimitUpdate = {
 
 @Injectable()
 export class TreasuryHandler {
+  private readonly reconciliationTopic =
+    loadEnv().KAFKA_RECONCILIATION_TOPIC ?? RECONCILIATION_TOPIC;
+
   constructor(
     private readonly accounts: CapacityAccountService,
     private readonly prisma: PrismaService,
@@ -31,8 +38,24 @@ export class TreasuryHandler {
     if (existing) {
       return 'duplicate';
     }
-    const payload = parseLimitPayload(envelope.payload, envelope.eventId);
     const stored = limitPayload(envelope.payload);
+    if (topic === this.reconciliationTopic) {
+      const snapshot = parseSnapshot(envelope.payload, envelope.eventId);
+      return this.accounts.applySnapshot({
+        eventId: envelope.eventId,
+        topic,
+        sequence: envelope.sequence,
+        programId: envelope.programId,
+        asOf: snapshot.asOf,
+        currency: snapshot.currency,
+        creditLimitMinor: snapshot.creditLimitMinor,
+        limitSequence: snapshot.limitSequence,
+        status: snapshot.status,
+        reservations: snapshot.reservations,
+        payload: stored,
+      });
+    }
+    const payload = parseLimitPayload(envelope.payload, envelope.eventId);
     return this.accounts.applyLimitUpdate({
       eventId: envelope.eventId,
       topic,
@@ -51,7 +74,10 @@ export class TreasuryHandler {
         data: {
           eventId: input.eventId,
           topic: input.topic,
-          eventType: 'LIMIT_UPDATE',
+          eventType:
+            input.topic === this.reconciliationTopic
+              ? 'RECONCILIATION'
+              : 'LIMIT_UPDATE',
           sequence: input.sequence,
           programId: input.programId,
           status: 'FAILED',
