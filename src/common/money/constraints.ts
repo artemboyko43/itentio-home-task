@@ -45,6 +45,25 @@ export function IsMinorAmount(): PropertyDecorator {
   return Validate(MinorAmountConstraint);
 }
 
+@ValidatorConstraint({ name: 'positiveMinorAmount', async: false })
+export class PositiveMinorAmountConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    try {
+      return parseMinor(value) > 0n;
+    } catch {
+      return false;
+    }
+  }
+
+  defaultMessage(): string {
+    return 'Amount must be a string of minor-unit digits greater than zero';
+  }
+}
+
+export function IsPositiveMinorAmount(): PropertyDecorator {
+  return Validate(PositiveMinorAmountConstraint);
+}
+
 export function IsKnownCurrency(): PropertyDecorator {
   return Validate(KnownCurrencyConstraint);
 }

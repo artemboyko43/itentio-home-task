@@ -13,9 +13,9 @@ import {
   ApiOkResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { randomUUID } from 'node:crypto';
 import { CurrentUser } from '../common/auth/current-user.decorator';
 import type { AuthUser } from '../common/auth/jwt.strategy';
+import { correlationIdFrom } from '../common/http/request-id';
 import { parseMinor } from '../common/money/money';
 import { CapacityAccountService } from '../capacity/capacity-account.service';
 import { CreateProgramDto } from './dto/create-program.dto';
@@ -50,7 +50,7 @@ export class ProgramsController {
       currency: body.currency,
       creditLimitMinor: parseMinor(body.creditLimitMinor),
       actorSubject: user.sub,
-      correlationId: correlationId(request),
+      correlationId: correlationIdFrom(request),
     });
     return presentProgram(program);
   }
@@ -70,10 +70,4 @@ export class ProgramsController {
   ): Promise<AvailabilityView> {
     return presentAvailability(await this.accounts.getProgram(programId));
   }
-}
-
-function correlationId(request: RequestWithId): string {
-  return typeof request.id === 'string' && request.id.length > 0
-    ? request.id
-    : randomUUID();
 }

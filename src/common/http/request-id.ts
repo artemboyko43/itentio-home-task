@@ -13,3 +13,9 @@ export function resolveRequestId(
   setHeader('X-Request-Id', requestId);
   return requestId;
 }
+
+export function correlationIdFrom(request: { id?: unknown }): string {
+  return typeof request.id === 'string' && request.id.length > 0
+    ? request.id
+    : randomUUID();
+}

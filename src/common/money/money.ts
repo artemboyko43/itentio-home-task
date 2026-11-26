@@ -1,4 +1,5 @@
 const MAX_MINOR = (1n << 63n) - 1n;
+export const RATE_SCALE = 10n ** 12n;
 
 export function parseMinor(input: unknown): bigint {
   if (typeof input !== 'string' || !/^[0-9]+$/.test(input)) {
@@ -39,4 +40,18 @@ export function convert(
     throw new Error('Converted amount exceeds signed 64-bit range');
   }
   return amount;
+}
+
+export function formatRate(numerator: bigint, denominator: bigint): string {
+  if (numerator <= 0n || denominator <= 0n) {
+    throw new Error('formatRate requires a positive rational');
+  }
+  const product = numerator * RATE_SCALE;
+  let scaled = product / denominator;
+  const remainder = product % denominator;
+  if (remainder * 2n >= denominator) {
+    scaled += 1n;
+  }
+  const digits = scaled.toString().padStart(13, '0');
+  return `${digits.slice(0, -12)}.${digits.slice(-12)}`;
 }

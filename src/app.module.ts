@@ -3,8 +3,10 @@ import { LoggerModule } from 'nestjs-pino';
 import { AuthModule } from './common/auth/auth.module';
 import { resolveRequestId } from './common/http/request-id';
 import { HealthModule } from './health/health.module';
+import { MetricsModule } from './metrics/metrics.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProgramsModule } from './programs/programs.module';
+import { ReservationsModule } from './reservations/reservations.module';
 
 @Module({
   imports: [
@@ -19,7 +21,9 @@ import { ProgramsModule } from './programs/programs.module';
     PrismaModule,
     AuthModule,
     HealthModule,
+    MetricsModule,
     ProgramsModule,
+    ReservationsModule,
   ],
 })
 export class AppModule {}
