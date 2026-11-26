@@ -3,8 +3,8 @@ import { LoggerModule } from 'nestjs-pino';
 import { AuthModule } from './common/auth/auth.module';
 import { resolveRequestId } from './common/http/request-id';
 import { HealthModule } from './health/health.module';
-import { PingController } from './ping/ping.controller';
 import { PrismaModule } from './prisma/prisma.module';
+import { ProgramsModule } from './programs/programs.module';
 
 @Module({
   imports: [
@@ -19,7 +19,7 @@ import { PrismaModule } from './prisma/prisma.module';
     PrismaModule,
     AuthModule,
     HealthModule,
+    ProgramsModule,
   ],
-  controllers: [PingController],
 })
 export class AppModule {}

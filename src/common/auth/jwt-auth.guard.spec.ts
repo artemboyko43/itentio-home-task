@@ -3,12 +3,14 @@ import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { CapacityAccountService } from '../../capacity/capacity-account.service';
+import { DomainException } from '../errors/domain.exception';
 import { HealthController } from '../../health/health.controller';
 import { PrismaService } from '../../prisma/prisma.service';
+import { ProgramsController } from '../../programs/programs.controller';
 import { mintDevToken } from './mint-dev-token';
 import { AuthModule } from './auth.module';
 import { UNAUTHENTICATED_DETAIL } from '../errors/problem-details';
-import { PingController } from '../../ping/ping.controller';
 
 const env = {
   NODE_ENV: 'test',
@@ -23,6 +25,11 @@ const env = {
 describe('JWT auth', () => {
   let app: INestApplication;
   const prisma = { $queryRaw: jest.fn() };
+  const accounts = {
+    openProgram: jest.fn(),
+    getProgram: jest.fn(),
+  };
+  const programId = '00000000-0000-4000-8000-000000000001';
 
   beforeAll(() => {
     Object.assign(process.env, env);
@@ -30,10 +37,15 @@ describe('JWT auth', () => {
 
   beforeEach(async () => {
     prisma.$queryRaw.mockReset();
+    accounts.openProgram.mockReset();
+    accounts.getProgram.mockReset();
     const moduleRef = await Test.createTestingModule({
       imports: [AuthModule],
-      controllers: [HealthController, PingController],
-      providers: [{ provide: PrismaService, useValue: prisma }],
+      controllers: [HealthController, ProgramsController],
+      providers: [
+        { provide: PrismaService, useValue: prisma },
+        { provide: CapacityAccountService, useValue: accounts },
+      ],
     }).compile();
     app = moduleRef.createNestApplication();
     await app.init();
@@ -61,7 +73,12 @@ describe('JWT auth', () => {
 
   it('rejects a protected route without a token', async () => {
     const response = await request(app.getHttpServer() as App)
-      .get('/v1/ping')
+      .post('/v1/programs')
+      .send({
+        name: 'EU Supply Chain 2026',
+        currency: 'USD',
+        creditLimitMinor: '1',
+      })
       .expect(HttpStatus.UNAUTHORIZED)
       .expect('content-type', /application\/problem\+json/);
 
@@ -69,20 +86,34 @@ describe('JWT auth', () => {
       status: 401,
       code: 'UNAUTHENTICATED',
       detail: UNAUTHENTICATED_DETAIL,
-      instance: '/v1/ping',
+      instance: '/v1/programs',
     });
+    expect(accounts.openProgram).not.toHaveBeenCalled();
   });
 
   it('accepts a dev token and rejects a token for another audience', async () => {
+    accounts.getProgram.mockRejectedValue(
+      new DomainException(
+        HttpStatus.NOT_FOUND,
+        'NOT_FOUND',
+        'Not found',
+        `Program ${programId} was not found.`,
+      ),
+    );
     const token = mintDevToken(process.env);
     const http = app.getHttpServer() as App;
 
     await request(http)
-      .get('/v1/ping')
+      .get(`/v1/programs/${programId}`)
       .set('Authorization', `Bearer ${token}`)
-      .expect(HttpStatus.OK)
-      .expect({ sub: 'dev-user' });
+      .expect(HttpStatus.NOT_FOUND)
+      .expect((response) => {
+        const body = response.body as { code?: string };
+        expect(body.code).toBe('NOT_FOUND');
+      });
+    expect(accounts.getProgram).toHaveBeenCalledWith(programId);
 
+    accounts.getProgram.mockClear();
     const wrongAudience = new JwtService({
       secret: env.JWT_SECRET,
       signOptions: {
@@ -94,12 +125,13 @@ describe('JWT auth', () => {
     }).sign({ sub: 'dev-user' });
 
     await request(http)
-      .get('/v1/ping')
+      .get(`/v1/programs/${programId}`)
       .set('Authorization', `Bearer ${wrongAudience}`)
       .expect(HttpStatus.UNAUTHORIZED)
       .expect((response) => {
         const body = response.body as { code?: string };
         expect(body.code).toBe('UNAUTHENTICATED');
       });
+    expect(accounts.getProgram).not.toHaveBeenCalled();
   });
 });
