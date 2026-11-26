@@ -7,7 +7,20 @@ import { TreasuryMessageError } from './treasury-message.error';
 const topic = 'treasury.capacity.updates';
 const eventId = '3b1f0a2c-1111-4222-8333-444455556666';
 
+const env = {
+  DATABASE_URL: 'postgresql://capacity:capacity@localhost:5432/capacity',
+  JWT_SECRET: 'dev-only-secret-change-me-32chars-min',
+  JWT_ISSUER: 'capacity-service',
+  JWT_AUDIENCE: 'capacity-api',
+  AUTH_DEV_TOKEN_ENABLED: 'true',
+  KAFKA_ENABLED: 'false',
+};
+
 describe('TreasuryConsumer', () => {
+  beforeAll(() => {
+    Object.assign(process.env, env);
+  });
+
   it('publishes a non-retryable message to the DLQ and resolves', async () => {
     const handler = {
       handle: jest
