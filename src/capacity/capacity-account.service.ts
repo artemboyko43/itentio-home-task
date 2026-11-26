@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { Prisma, type Program } from '@prisma/client';
 import { CLOCK, type Clock } from './clock';
 import { DomainException } from '../common/errors/domain.exception';
+import { INTERNAL_DETAIL } from '../common/errors/problem-details';
+import { decodeCursor, encodeCursor } from '../common/http/cursor';
 import { assertCurrency } from '../common/money/currency';
 import { formatMinor, formatRate } from '../common/money/money';
 import {
@@ -15,6 +17,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
   presentReservation,
   type QuoteView,
+  type ReservationPage,
   type ReservationView,
 } from './reservation-view';
 
@@ -42,6 +45,24 @@ export type ReserveInvoice = {
 export type StoredResponse = {
   status: number;
   body: ReservationView;
+};
+
+export type ReleaseReservation = {
+  reservationId: string;
+  actorSubject: string;
+  correlationId: string;
+  idempotencyKey: string;
+  method: string;
+  path: string;
+  requestHash: string;
+};
+
+type IdempotentCall = {
+  actorSubject: string;
+  method: string;
+  path: string;
+  idempotencyKey: string;
+  requestHash: string;
 };
 
 type LockedProgram = {
@@ -125,6 +146,72 @@ export class CapacityAccountService {
       reservation.program.currency,
       reservation.program.creditLimitMinor - reservation.program.reservedMinor,
     );
+  }
+
+  async listReservations(input: {
+    programId: string;
+    status?: 'ACTIVE' | 'RELEASED';
+    limit: number;
+    cursor?: string;
+  }): Promise<ReservationPage> {
+    const program = await this.getProgram(input.programId);
+    const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
+    const statusFilter = input.status
+      ? Prisma.sql`AND status::text = ${input.status}`
+      : Prisma.empty;
+    const cursorFilter = cursor
+      ? Prisma.sql`AND (
+          created_at < CAST(${cursor.createdAt} AS timestamptz)
+          OR (
+            created_at = CAST(${cursor.createdAt} AS timestamptz)
+            AND id < CAST(${cursor.id} AS uuid)
+          )
+        )`
+      : Prisma.empty;
+    const rows = await this.prisma.$queryRaw<
+      { id: string; createdAt: string }[]
+    >`
+      SELECT id,
+             to_char(
+               created_at AT TIME ZONE 'UTC',
+               'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+             ) AS "createdAt"
+      FROM reservations
+      WHERE program_id = CAST(${program.id} AS uuid)
+      ${statusFilter}
+      ${cursorFilter}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${input.limit + 1}
+    `;
+    const page = rows.slice(0, input.limit);
+    const records = await this.prisma.reservation.findMany({
+      where: { id: { in: page.map((row) => row.id) } },
+    });
+    const byId = new Map(records.map((row) => [row.id, row]));
+    const available = program.creditLimitMinor - program.reservedMinor;
+    const last = page.at(-1);
+    return {
+      data: page.flatMap((row) => {
+        const reservation = byId.get(row.id);
+        return reservation
+          ? [presentReservation(reservation, program.currency, available)]
+          : [];
+      }),
+      nextCursor:
+        rows.length > input.limit && last
+          ? encodeCursor(last.createdAt, last.id)
+          : null,
+    };
+  }
+
+  async release(input: ReleaseReservation): Promise<StoredResponse> {
+    const preview = await this.prisma.reservation.findUnique({
+      where: { id: input.reservationId },
+    });
+    if (!preview) {
+      throw missingReservation(input.reservationId);
+    }
+    return this.releaseWithRetry(input, preview.programId);
   }
 
   async quote(input: {
@@ -330,7 +417,7 @@ export class CapacityAccountService {
   }
 
   private async readIdempotentReply(
-    input: ReserveInvoice,
+    input: IdempotentCall,
   ): Promise<StoredResponse> {
     const existing = await this.prisma.idempotencyRecord.findUnique({
       where: { actorSubject_method_path_key: idempotencyWhere(input) },
@@ -345,6 +432,129 @@ export class CapacityAccountService {
     }
     return replyFromRecord(existing, input.requestHash);
   }
+
+  private async releaseWithRetry(
+    input: ReleaseReservation,
+    programId: string,
+  ): Promise<StoredResponse> {
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.writeRelease(input, programId);
+      } catch (error) {
+        if (error instanceof DomainException) {
+          throw error;
+        }
+        if (uniqueKind(error) === 'idempotency') {
+          return this.readIdempotentReply(input);
+        }
+        if (isRetryable(error) && attempt < 2) {
+          last = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw last;
+  }
+
+  private async writeRelease(
+    input: ReleaseReservation,
+    programId: string,
+  ): Promise<StoredResponse> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        const locked = await lockProgram(tx, programId);
+        const existing = await tx.idempotencyRecord.findUnique({
+          where: { actorSubject_method_path_key: idempotencyWhere(input) },
+        });
+        if (existing) {
+          return replyFromRecord(existing, input.requestHash);
+        }
+
+        const reservation = await tx.reservation.findUnique({
+          where: { id: input.reservationId },
+        });
+        if (!reservation || reservation.programId !== locked.id) {
+          throw missingReservation(input.reservationId);
+        }
+
+        const creditLimitMinor = asMinor(locked.creditLimitMinor);
+        const reservedMinor = asMinor(locked.reservedMinor);
+        if (reservation.status === 'RELEASED') {
+          const body = presentReservation(
+            reservation,
+            locked.currency,
+            creditLimitMinor - reservedMinor,
+          );
+          await tx.idempotencyRecord.create({
+            data: idempotencyData(input, HttpStatus.OK, body),
+          });
+          return { status: HttpStatus.OK, body };
+        }
+
+        const reservedAfter = reservedMinor - reservation.programAmountMinor;
+        if (reservedAfter < 0n) {
+          this.logger.error(
+            JSON.stringify({
+              programId: locked.id,
+              reservationId: reservation.id,
+              msg: 'Reserved total drifted below zero',
+            }),
+          );
+          throw new DomainException(
+            HttpStatus.INTERNAL_SERVER_ERROR,
+            'INTERNAL',
+            'Internal server error',
+            INTERNAL_DETAIL,
+          );
+        }
+
+        const released = await tx.reservation.update({
+          where: { id: reservation.id },
+          data: { status: 'RELEASED', releasedAt: this.clock() },
+        });
+        const updated = await tx.program.updateMany({
+          where: { id: locked.id, version: Number(locked.version) },
+          data: {
+            reservedMinor: reservedAfter,
+            version: { increment: 1 },
+          },
+        });
+        if (updated.count !== 1) {
+          throw new VersionMismatchError();
+        }
+        await tx.capacityLedgerEntry.create({
+          data: {
+            id: randomUUID(),
+            programId: locked.id,
+            reservationId: released.id,
+            type: 'RELEASE',
+            reservedDeltaMinor: -reservation.programAmountMinor,
+            reservedAfterMinor: reservedAfter,
+            limitAfterMinor: creditLimitMinor,
+            actorSubject: input.actorSubject,
+            correlationId: input.correlationId,
+            metadata: {},
+          },
+        });
+        const body = presentReservation(
+          released,
+          locked.currency,
+          creditLimitMinor - reservedAfter,
+        );
+        await tx.idempotencyRecord.create({
+          data: idempotencyData(input, HttpStatus.OK, body),
+        });
+        return { status: HttpStatus.OK, body };
+      },
+      {
+        timeout: 20_000,
+        maxWait: 5_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  }
 }
 
 class VersionMismatchError extends Error {
@@ -353,7 +563,7 @@ class VersionMismatchError extends Error {
   }
 }
 
-function idempotencyWhere(input: ReserveInvoice): {
+function idempotencyWhere(input: IdempotentCall): {
   actorSubject: string;
   method: string;
   path: string;
@@ -414,6 +624,41 @@ async function lockProgram(
     );
   }
   return locked;
+}
+
+function idempotencyData(
+  input: IdempotentCall,
+  responseStatus: number,
+  body: ReservationView,
+): {
+  id: string;
+  actorSubject: string;
+  key: string;
+  method: string;
+  path: string;
+  requestHash: string;
+  responseStatus: number;
+  responseBody: ReservationView;
+} {
+  return {
+    id: randomUUID(),
+    actorSubject: input.actorSubject,
+    key: input.idempotencyKey,
+    method: input.method,
+    path: input.path,
+    requestHash: input.requestHash,
+    responseStatus,
+    responseBody: body,
+  };
+}
+
+function missingReservation(id: string): DomainException {
+  return new DomainException(
+    HttpStatus.NOT_FOUND,
+    'NOT_FOUND',
+    'Not found',
+    `Reservation ${id} was not found.`,
+  );
 }
 
 function asMinor(value: bigint | number | string): bigint {

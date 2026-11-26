@@ -18,6 +18,11 @@ export type ReservationView = {
   availableMinor: string;
 };
 
+export type ReservationPage = {
+  data: ReservationView[];
+  nextCursor: string | null;
+};
+
 export type QuoteView = {
   indicative: true;
   programId: string;

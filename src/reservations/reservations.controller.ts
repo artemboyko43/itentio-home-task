@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Headers,
+  Query,
   HttpCode,
   HttpStatus,
   Param,
@@ -25,12 +26,21 @@ import { hashRequest, requireIdempotencyKey } from '../common/http/idempotency';
 import { correlationIdFrom } from '../common/http/request-id';
 import { parseMinor } from '../common/money/money';
 import { CapacityAccountService } from '../capacity/capacity-account.service';
+import {
+  ListReservationsQueryDto,
+  ReleaseReservationDto,
+  ReservationPageDto,
+} from './dto/list-reservations.query';
 import { QuoteInvoiceDto, ReserveInvoiceDto } from './dto/reserve-invoice.dto';
 import {
   QuoteResponseDto,
   ReservationResponseDto,
 } from './dto/reservation.response';
-import type { QuoteView, ReservationView } from './reservations.presenter';
+import type {
+  QuoteView,
+  ReservationPage,
+  ReservationView,
+} from './reservations.presenter';
 
 type RequestWithId = { id?: unknown };
 
@@ -80,6 +90,45 @@ export class ReservationsController {
         sourceAmountMinor: body.sourceAmountMinor,
         sourceCurrency: body.sourceCurrency,
       }),
+    });
+    response.status(result.status);
+    return result.body;
+  }
+
+  @Get('v1/programs/:programId/reservations')
+  @ApiOkResponse({ type: ReservationPageDto })
+  list(
+    @Param('programId', ParseUUIDPipe) programId: string,
+    @Query() query: ListReservationsQueryDto,
+  ): Promise<ReservationPage> {
+    return this.accounts.listReservations({
+      programId,
+      status: query.status,
+      limit: query.limit ?? 50,
+      cursor: query.cursor,
+    });
+  }
+
+  @Post('v1/reservations/:reservationId/release')
+  @HttpCode(HttpStatus.OK)
+  @ApiHeader({ name: 'Idempotency-Key', required: true })
+  @ApiOkResponse({ type: ReservationResponseDto })
+  async release(
+    @Param('reservationId', ParseUUIDPipe) reservationId: string,
+    @Body() _body: ReleaseReservationDto,
+    @Headers('idempotency-key') idempotencyKey: string | string[] | undefined,
+    @CurrentUser() user: AuthUser,
+    @Req() request: RequestWithId,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<ReservationView> {
+    const result = await this.accounts.release({
+      reservationId,
+      actorSubject: user.sub,
+      correlationId: correlationIdFrom(request),
+      idempotencyKey: requireIdempotencyKey(idempotencyKey),
+      method: 'POST',
+      path: `/v1/reservations/${reservationId}/release`,
+      requestHash: hashRequest({}),
     });
     response.status(result.status);
     return result.body;

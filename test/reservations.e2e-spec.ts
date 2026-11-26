@@ -422,6 +422,245 @@ describe('reservations (e2e)', () => {
     expect(quoted.body).toMatchObject({ code: 'PROGRAM_NOT_ACTIVE' });
     expect(await prisma.reservation.count()).toBe(0);
   });
+
+  it('releases the stored EUR amount and ignores a second release', async () => {
+    const programId = await createProgram(http, token, '1000000000');
+    const reserved = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-2026-0001', '10000', 'EUR'),
+      'release-eur-key',
+    ).expect(201);
+    const reservationId = (reserved.body as { id: string }).id;
+    const before = await prisma.reservation.findUniqueOrThrow({
+      where: { id: reservationId },
+    });
+
+    const released = await releaseReservation(
+      http,
+      token,
+      reservationId,
+      'release-eur-001',
+    ).expect(200);
+    expect(released.body).toMatchObject({
+      id: reservationId,
+      status: 'RELEASED',
+      programAmountMinor: '10855',
+      sourceAmountMinor: '10000',
+      sourceCurrency: 'EUR',
+      fxRate: '1.085500000000',
+      fxAsOf: before.fxAsOf.toISOString(),
+      availableMinor: '1000000000',
+    });
+    expect((released.body as { releasedAt: string | null }).releasedAt).toEqual(
+      expect.any(String),
+    );
+
+    const after = await prisma.reservation.findUniqueOrThrow({
+      where: { id: reservationId },
+    });
+    expect(after.programAmountMinor).toBe(before.programAmountMinor);
+    expect(after.fxNumerator).toBe(before.fxNumerator);
+    expect(after.fxDenominator).toBe(before.fxDenominator);
+    expect(after.fxAsOf.toISOString()).toBe(before.fxAsOf.toISOString());
+    expect(after.sourceAmountMinor).toBe(before.sourceAmountMinor);
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program.reservedMinor).toBe(0n);
+
+    const ledger = await prisma.capacityLedgerEntry.findMany({
+      where: { programId, type: 'RELEASE' },
+    });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]?.reservedDeltaMinor).toBe(-10855n);
+    expect(ledger[0]?.reservedAfterMinor).toBe(0n);
+
+    const again = await releaseReservation(
+      http,
+      token,
+      reservationId,
+      'release-eur-002',
+    ).expect(200);
+    expect(again.body).toMatchObject({
+      status: 'RELEASED',
+      availableMinor: '1000000000',
+    });
+    expect(
+      await prisma.capacityLedgerEntry.count({
+        where: { programId, type: 'RELEASE' },
+      }),
+    ).toBe(1);
+
+    const replay = await releaseReservation(
+      http,
+      token,
+      reservationId,
+      'release-eur-001',
+    ).expect(200);
+    expect(replay.body).toEqual(released.body);
+
+    const reservedAgain = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-2026-0001', '10000', 'EUR'),
+      'release-eur-rebook',
+    ).expect(409);
+    expect(reservedAgain.body).toMatchObject({
+      code: 'INVOICE_ALREADY_RESERVED',
+    });
+  });
+
+  it('releases a reservation while the program is suspended', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const reserved = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-SUSPEND-REL', '1000', 'USD'),
+      'suspend-release-key',
+    ).expect(201);
+    await prisma.program.update({
+      where: { id: programId },
+      data: { status: 'SUSPENDED' },
+    });
+
+    const released = await releaseReservation(
+      http,
+      token,
+      (reserved.body as { id: string }).id,
+      'suspend-release-out',
+    ).expect(200);
+    expect(released.body).toMatchObject({
+      status: 'RELEASED',
+      availableMinor: '100000',
+    });
+  });
+
+  it('returns 500 when a release would drive reserved capacity below zero', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const reserved = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-DRIFT', '1000', 'USD'),
+      'drift-reserve-key',
+    ).expect(201);
+    await prisma.program.update({
+      where: { id: programId },
+      data: { reservedMinor: 0n },
+    });
+
+    const failed = await releaseReservation(
+      http,
+      token,
+      (reserved.body as { id: string }).id,
+      'drift-release-key',
+    ).expect(500);
+    expect(failed.body).toMatchObject({
+      code: 'INTERNAL',
+      detail: 'The server could not complete the request.',
+    });
+    const row = await prisma.reservation.findUniqueOrThrow({
+      where: { id: (reserved.body as { id: string }).id },
+    });
+    expect(row.status).toBe('ACTIVE');
+    expect(
+      await prisma.capacityLedgerEntry.count({
+        where: { programId, type: 'RELEASE' },
+      }),
+    ).toBe(0);
+  });
+
+  it('pages reservations without duplicates or gaps', async () => {
+    const programId = await createProgram(http, token, '1000000');
+    const created: string[] = [];
+    for (const name of ['INV-A', 'INV-B', 'INV-C']) {
+      const response = await reserve(
+        http,
+        token,
+        programId,
+        invoice(name, '1000', 'USD'),
+        `page-${name}`,
+      ).expect(201);
+      created.push((response.body as { id: string }).id);
+    }
+    await prisma.$executeRaw`
+      UPDATE reservations
+      SET created_at = TIMESTAMPTZ '2026-11-26 13:00:00.123456+00'
+      WHERE program_id = CAST(${programId} AS uuid)
+    `;
+
+    const first = await request(http)
+      .get(`/v1/programs/${programId}/reservations`)
+      .query({ limit: 2 })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const firstPage = first.body as {
+      data: { id: string }[];
+      nextCursor: string | null;
+    };
+    expect(firstPage.data).toHaveLength(2);
+    expect(firstPage.nextCursor).toEqual(expect.any(String));
+
+    const second = await request(http)
+      .get(`/v1/programs/${programId}/reservations`)
+      .query({ limit: 2, cursor: firstPage.nextCursor })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const secondPage = second.body as {
+      data: { id: string }[];
+      nextCursor: string | null;
+    };
+    expect(secondPage.data).toHaveLength(1);
+    expect(secondPage.nextCursor).toBeNull();
+
+    const seen = [...firstPage.data, ...secondPage.data].map((row) => row.id);
+    expect(new Set(seen).size).toBe(3);
+    expect([...seen].sort()).toEqual([...created].sort());
+
+    const stored = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT id
+      FROM reservations
+      WHERE program_id = CAST(${programId} AS uuid)
+      ORDER BY created_at DESC, id DESC
+    `;
+    expect(seen).toEqual(stored.map((row) => row.id));
+
+    await releaseReservation(
+      http,
+      token,
+      seen[0] ?? '',
+      'page-release-one',
+    ).expect(200);
+    const releasedOnly = await request(http)
+      .get(`/v1/programs/${programId}/reservations`)
+      .query({ status: 'RELEASED' })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(releasedOnly.body).toMatchObject({
+      data: [{ id: seen[0] }],
+      nextCursor: null,
+    });
+    const activeOnly = await request(http)
+      .get(`/v1/programs/${programId}/reservations`)
+      .query({ status: 'ACTIVE', limit: 10 })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const activeIds = (activeOnly.body as { data: { id: string }[] }).data.map(
+      (row) => row.id,
+    );
+    expect(activeIds.sort()).toEqual(seen.slice(1).sort());
+
+    const invalid = await request(http)
+      .get(`/v1/programs/${programId}/reservations`)
+      .query({ cursor: 'not-a-cursor' })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(400);
+    expect(invalid.body).toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
 });
 
 function invoice(
@@ -470,6 +709,19 @@ function reserve(
     .set('Authorization', `Bearer ${token}`)
     .set('Idempotency-Key', key)
     .send(body);
+}
+
+function releaseReservation(
+  http: App,
+  token: string,
+  reservationId: string,
+  key: string,
+): request.Test {
+  return request(http)
+    .post(`/v1/reservations/${reservationId}/release`)
+    .set('Authorization', `Bearer ${token}`)
+    .set('Idempotency-Key', key)
+    .send({});
 }
 
 function withConnectionLimit(url: string): string {
