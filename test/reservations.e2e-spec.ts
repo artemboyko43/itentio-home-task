@@ -662,6 +662,70 @@ describe('reservations (e2e)', () => {
       .expect(400);
     expect(invalid.body).toMatchObject({ code: 'VALIDATION_ERROR' });
   });
+
+  it('lists the reserve and the release newest first', async () => {
+    const programId = await createProgram(http, token, '1000000000');
+    const created = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-2026-0001', '10000', 'EUR'),
+      'ledger-reserve-key',
+    ).expect(201);
+    const reservationId = (created.body as { id: string }).id;
+    await releaseReservation(
+      http,
+      token,
+      reservationId,
+      'ledger-release-key',
+    ).expect(200);
+
+    const page = await request(http)
+      .get(`/v1/programs/${programId}/ledger`)
+      .query({ limit: 2 })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(page.body).toMatchObject({
+      data: [
+        {
+          type: 'RELEASE',
+          reservationId,
+          reservedDeltaMinor: '-10855',
+          reservedAfterMinor: '0',
+          limitAfterMinor: '1000000000',
+          actorSubject: 'dev-user',
+        },
+        {
+          type: 'RESERVE',
+          reservationId,
+          reservedDeltaMinor: '10855',
+          reservedAfterMinor: '10855',
+          limitAfterMinor: '1000000000',
+          actorSubject: 'dev-user',
+        },
+      ],
+    });
+    const nextCursor = (page.body as { nextCursor: string | null }).nextCursor;
+    expect(typeof nextCursor).toBe('string');
+
+    const older = await request(http)
+      .get(`/v1/programs/${programId}/ledger`)
+      .query({ cursor: nextCursor })
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(older.body).toMatchObject({
+      data: [
+        {
+          type: 'LIMIT_SET',
+          reservationId: null,
+          reservedDeltaMinor: '0',
+          reservedAfterMinor: '0',
+          limitAfterMinor: '1000000000',
+        },
+      ],
+      nextCursor: null,
+    });
+  });
 });
 
 function invoice(

@@ -3,6 +3,7 @@ import { LoggerModule } from 'nestjs-pino';
 import { AuthModule } from './common/auth/auth.module';
 import { resolveRequestId } from './common/http/request-id';
 import { HealthModule } from './health/health.module';
+import { LedgerModule } from './ledger/ledger.module';
 import { MetricsModule } from './metrics/metrics.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProgramsModule } from './programs/programs.module';
@@ -23,6 +24,7 @@ import { TreasuryModule } from './treasury/treasury.module';
     AuthModule,
     HealthModule,
     MetricsModule,
+    LedgerModule,
     ProgramsModule,
     ReservationsModule,
     TreasuryModule,

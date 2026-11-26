@@ -22,6 +22,10 @@ import {
 } from '../treasury/reconcile';
 import { TreasuryMessageError } from '../treasury/treasury-message.error';
 import {
+  presentLedgerEntry,
+  type LedgerPage,
+} from '../ledger/ledger.presenter';
+import {
   presentReservation,
   type QuoteView,
   type ReservationPage,
@@ -232,6 +236,54 @@ export class CapacityAccountService {
         return reservation
           ? [presentReservation(reservation, program.currency, available)]
           : [];
+      }),
+      nextCursor:
+        rows.length > input.limit && last
+          ? encodeCursor(last.createdAt, last.id)
+          : null,
+    };
+  }
+
+  async listLedger(input: {
+    programId: string;
+    limit: number;
+    cursor?: string;
+  }): Promise<LedgerPage> {
+    const program = await this.getProgram(input.programId);
+    const cursor = input.cursor ? decodeCursor(input.cursor) : undefined;
+    const cursorFilter = cursor
+      ? Prisma.sql`AND (
+          created_at < CAST(${cursor.createdAt} AS timestamptz)
+          OR (
+            created_at = CAST(${cursor.createdAt} AS timestamptz)
+            AND id < CAST(${cursor.id} AS uuid)
+          )
+        )`
+      : Prisma.empty;
+    const rows = await this.prisma.$queryRaw<
+      { id: string; createdAt: string }[]
+    >`
+      SELECT id,
+             to_char(
+               created_at AT TIME ZONE 'UTC',
+               'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+             ) AS "createdAt"
+      FROM capacity_ledger_entries
+      WHERE program_id = CAST(${program.id} AS uuid)
+      ${cursorFilter}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${input.limit + 1}
+    `;
+    const page = rows.slice(0, input.limit);
+    const records = await this.prisma.capacityLedgerEntry.findMany({
+      where: { id: { in: page.map((row) => row.id) } },
+    });
+    const byId = new Map(records.map((row) => [row.id, row]));
+    const last = page.at(-1);
+    return {
+      data: page.flatMap((row) => {
+        const entry = byId.get(row.id);
+        return entry ? [presentLedgerEntry(entry, row.createdAt)] : [];
       }),
       nextCursor:
         rows.length > input.limit && last
