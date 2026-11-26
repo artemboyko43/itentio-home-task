@@ -6,3 +6,137 @@ datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+
+enum ProgramStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+}
+
+enum ReservationOrigin {
+  API
+  TREASURY
+}
+
+enum LedgerEntryType {
+  RESERVE
+  RELEASE
+  ADJUST
+  LIMIT_SET
+}
+
+enum InboxStatus {
+  APPLIED
+  IGNORED_STALE
+  FAILED
+}
+
+model Program {
+  id               String        @id @db.Uuid
+  name             String
+  currency         String        @db.VarChar(3)
+  creditLimitMinor BigInt        @map("credit_limit_minor")
+  reservedMinor    BigInt        @default(0) @map("reserved_minor")
+  status           ProgramStatus @default(ACTIVE)
+  limitSequence    BigInt        @default(0) @map("limit_sequence")
+  snapshotSequence BigInt        @default(0) @map("snapshot_sequence")
+  snapshotAsOf     DateTime?     @map("snapshot_as_of") @db.Timestamptz(6)
+  version          Int           @default(0)
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  reservations  Reservation[]
+  ledgerEntries CapacityLedgerEntry[]
+
+  @@map("programs")
+}
+
+model Reservation {
+  id                 String             @id @db.Uuid
+  programId          String             @map("program_id") @db.Uuid
+  externalInvoiceId  String             @map("external_invoice_id")
+  status             ReservationStatus
+  origin             ReservationOrigin
+  sourceAmountMinor  BigInt             @map("source_amount_minor")
+  sourceCurrency     String             @map("source_currency") @db.VarChar(3)
+  programAmountMinor BigInt             @map("program_amount_minor")
+  fxNumerator        BigInt             @map("fx_numerator")
+  fxDenominator      BigInt             @map("fx_denominator")
+  fxAsOf             DateTime           @map("fx_as_of") @db.Timestamptz(6)
+  reservedAt         DateTime           @map("reserved_at") @db.Timestamptz(6)
+  releasedAt         DateTime?          @map("released_at") @db.Timestamptz(6)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  program       Program               @relation(fields: [programId], references: [id])
+  ledgerEntries CapacityLedgerEntry[]
+
+  @@unique([programId, externalInvoiceId])
+  @@index([programId, status])
+  @@map("reservations")
+}
+
+model CapacityLedgerEntry {
+  id                 String          @id @db.Uuid
+  programId          String          @map("program_id") @db.Uuid
+  reservationId      String?         @map("reservation_id") @db.Uuid
+  type               LedgerEntryType
+  reservedDeltaMinor BigInt          @map("reserved_delta_minor")
+  reservedAfterMinor BigInt          @map("reserved_after_minor")
+  limitAfterMinor    BigInt          @map("limit_after_minor")
+  actorSubject       String          @map("actor_subject")
+  correlationId      String          @map("correlation_id")
+  metadata           Json
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  program     Program      @relation(fields: [programId], references: [id])
+  reservation Reservation? @relation(fields: [reservationId], references: [id])
+
+  @@index([programId, createdAt(sort: Desc)])
+  @@map("capacity_ledger_entries")
+}
+
+model IdempotencyRecord {
+  id             String   @id @db.Uuid
+  actorSubject   String   @map("actor_subject")
+  key            String
+  method         String
+  path           String
+  requestHash    String   @map("request_hash")
+  responseStatus Int      @map("response_status")
+  responseBody   Json     @map("response_body")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([actorSubject, method, path, key])
+  @@map("idempotency_records")
+}
+
+model InboxMessage {
+  eventId     String      @id @map("event_id")
+  topic       String
+  eventType   String      @map("event_type")
+  sequence    BigInt?
+  programId   String?     @map("program_id") @db.Uuid
+  status      InboxStatus
+  error       String?
+  payload     Json
+  receivedAt  DateTime    @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt DateTime?   @map("processed_at") @db.Timestamptz(6)
+
+  @@map("inbox_messages")
+}
+
+model FxRate {
+  baseCurrency  String   @map("base_currency") @db.VarChar(3)
+  quoteCurrency String   @map("quote_currency") @db.VarChar(3)
+  numerator     BigInt
+  denominator   BigInt
+  asOf          DateTime @map("as_of") @db.Timestamptz(6)
+
+  @@id([baseCurrency, quoteCurrency])
+  @@map("fx_rates")
+}

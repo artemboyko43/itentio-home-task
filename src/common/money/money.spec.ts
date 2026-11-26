@@ -1,0 +1,43 @@
+import { ceilDiv, convert, formatMinor, parseMinor } from './money';
+
+const SCALE = 10n ** 12n;
+const EUR_USD = 1_085_500_000_000n;
+
+describe('money', () => {
+  it('parses a digit string and rejects JSON numbers and other shapes', () => {
+    expect(parseMinor('0')).toBe(0n);
+    expect(parseMinor('10000')).toBe(10000n);
+    expect(parseMinor('9223372036854775807')).toBe(9223372036854775807n);
+
+    expect(() => parseMinor(10000)).toThrow(/string/);
+    expect(() => parseMinor('10.5')).toThrow(/string/);
+    expect(() => parseMinor('-1')).toThrow(/string/);
+    expect(() => parseMinor('')).toThrow(/string/);
+    expect(() => parseMinor('9223372036854775808')).toThrow(/64-bit/);
+  });
+
+  it('formats minor units as a decimal string', () => {
+    expect(formatMinor(10855n)).toBe('10855');
+    expect(formatMinor(-10855n)).toBe('-10855');
+  });
+
+  it('ceil-divides positive integers', () => {
+    expect(ceilDiv(0n, 10n)).toBe(0n);
+    expect(ceilDiv(10n, 5n)).toBe(2n);
+    expect(ceilDiv(1n, 2n)).toBe(1n);
+    expect(() => ceilDiv(-1n, 2n)).toThrow(/non-negative/);
+  });
+
+  it('converts same-currency amounts without rounding', () => {
+    expect(convert(10000n, SCALE, SCALE)).toBe(10000n);
+  });
+
+  it('ceilings a rate that does not divide evenly', () => {
+    expect(convert(10000n, EUR_USD, SCALE)).toBe(10855n);
+    expect(convert(10000n, 1_085_510_000_000n, SCALE)).toBe(10856n);
+  });
+
+  it('inverts the worked EUR/USD rate back to the source amount', () => {
+    expect(convert(10855n, SCALE, EUR_USD)).toBe(10000n);
+  });
+});
