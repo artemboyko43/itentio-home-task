@@ -9,7 +9,7 @@
 | Save the HTTP response in the same transaction | A cache of idempotency keys | A replay returns the original body, including the availability from that moment |
 | Convert before the lock, and store the rate | Convert again on release | Release must give back the amount we actually held |
 | A separate sequence per Kafka topic | One global sequence | A snapshot and a limit change are not one stream |
-| Keep local changes strictly after `asOf` | Trust the snapshot clock field `occurredAt` | Treasury owns the past. We own what happened since |
+| Keep local changes strictly after `asOf` | Trust the snapshot clock field `occurredAt` | Treasury owns the past. We own what happened since. A later snapshot cannot move `asOf` backwards |
 | Copy poison to the dead-letter topic, then mark it failed | Mark it failed first | If the copy fails, the next delivery must still be allowed to run |
 | Leave retryable failures on the topic | Dead-letter them after a few hundred milliseconds | A two-second database restart must not drop a "suspend this program" message |
 | No cache in front of the balance | Redis | A cache would be a second balance |

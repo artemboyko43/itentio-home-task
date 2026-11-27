@@ -125,13 +125,15 @@ Publishing either sample a second time changes nothing.
 
 ## How a reserve stays correct
 
-One program is one database lock. The reserve, the ledger row, and the saved HTTP response commit together. Replaying a request returns the body that was saved, including the availability from that moment.
+One program is one database lock. The reserve, the ledger row, and the saved HTTP response commit together.
 
-A snapshot is treasury's list of what was outstanding at `asOf`. Anything we reserved or released after that time stays as we left it. Treasury owns the past. We own what happened since.
+A success is what we save. Replaying it returns that body, including the availability from that moment. A refusal, including not enough capacity, is not saved, so the same key can succeed once the balance allows it.
 
-A cross-currency amount is converted once, with the rate rounded up, and that program amount is what we store. Release gives back that stored amount. It does not ask for a new rate. `10000` EUR in, `10855` USD reserved, `10855` USD back.
+A snapshot is treasury's list of what was outstanding at `asOf`. Treasury has to have ingested everything up to that moment. Anything we reserved or released after that time stays as we left it. A later snapshot cannot move `asOf` backwards.
 
-A treasury message that cannot be applied is copied to the dead-letter topic, and only then marked failed. If the database or that topic is briefly down, the message stays where it was and Kafka delivers it again. Saved responses and inbox rows are kept, so a replay later still means the same thing.
+A cross-currency amount is converted once. The stored rate is the price of one major unit, and the decimal places of the two currencies are applied before we round up. Release gives back the stored program amount. It does not ask for a new rate. `10000` EUR in, `10855` USD reserved, `10855` USD back. `1000000` JPY in, `670000` USD reserved.
+
+A treasury message that cannot be applied is copied to the dead-letter topic, and only then marked failed. If that copy lands and the failure row does not, Kafka delivers the message again, so the dead-letter topic can hold two copies. If the database or that topic is briefly down, the message stays where it was. Saved responses and inbox rows are kept, so a replay later still means the same thing.
 
 ## Routes
 

@@ -18,6 +18,7 @@ export interface FxRateProvider {
     sourceCurrency: string,
     programCurrency: string,
     sourceAmountMinor: bigint,
+    now: Date,
   ): Promise<FxQuote>;
 }
 

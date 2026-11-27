@@ -205,6 +205,7 @@ export async function quoteInvoice(
     sourceCurrency: string;
     sourceAmountMinor: bigint;
   },
+  now: Date,
 ): Promise<QuoteView> {
   const program = await requireProgram(prisma, input.programId);
   if (program.status !== 'ACTIVE') {
@@ -214,6 +215,7 @@ export async function quoteInvoice(
     input.sourceCurrency,
     program.currency,
     input.sourceAmountMinor,
+    now,
   );
   const available = program.creditLimitMinor - program.reservedMinor;
   return {

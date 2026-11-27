@@ -187,6 +187,13 @@ describe('programs (e2e)', () => {
       .expect('content-type', /application\/problem\+json/);
     expect(numeric.body).toMatchObject({ code: 'VALIDATION_ERROR' });
 
+    const longName = await request(http)
+      .post('/v1/programs')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ ...programBody, name: 'A'.repeat(201) })
+      .expect(400);
+    expect(longName.body).toMatchObject({ code: 'VALIDATION_ERROR' });
+
     const currency = await request(http)
       .post('/v1/programs')
       .set('Authorization', `Bearer ${token}`)

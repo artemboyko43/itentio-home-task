@@ -366,6 +366,50 @@ describe('reservations (e2e)', () => {
     expect(await prisma.reservation.count()).toBe(0);
   });
 
+  it('reserves yen using the currency exponents', async () => {
+    const programId = await createProgram(http, token, '1000000000');
+    const reserved = await request(http)
+      .post(`/v1/programs/${programId}/reservations`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'jpy-reserve-01')
+      .send({
+        externalInvoiceId: 'INV-JPY',
+        sourceAmountMinor: '1000000',
+        sourceCurrency: 'JPY',
+      })
+      .expect(201);
+
+    expect(reserved.body).toMatchObject({
+      sourceAmountMinor: '1000000',
+      sourceCurrency: 'JPY',
+      programAmountMinor: '670000',
+      fxRate: '0.006700000000',
+      availableMinor: '999330000',
+    });
+  });
+
+  it('inverts the yen rate onto a yen program', async () => {
+    const programId = await createProgram(http, token, '10000000', 'JPY');
+    const reserved = await request(http)
+      .post(`/v1/programs/${programId}/reservations`)
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'usd-on-jpy-01')
+      .send({
+        externalInvoiceId: 'INV-USD',
+        sourceAmountMinor: '670000',
+        sourceCurrency: 'USD',
+      })
+      .expect(201);
+
+    expect(reserved.body).toMatchObject({
+      sourceAmountMinor: '670000',
+      sourceCurrency: 'USD',
+      programAmountMinor: '1000000',
+      programCurrency: 'JPY',
+      availableMinor: '9000000',
+    });
+  });
+
   it('rejects a numeric reserve amount and a zero amount', async () => {
     const programId = await createProgram(http, token, '100000');
     const numeric = await reserve(

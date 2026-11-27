@@ -1,4 +1,11 @@
-import { ceilDiv, convert, formatMinor, formatRate, parseMinor } from './money';
+import {
+  ceilDiv,
+  convert,
+  convertAcross,
+  formatMinor,
+  formatRate,
+  parseMinor,
+} from './money';
 
 const SCALE = 10n ** 12n;
 const EUR_USD = 1_085_500_000_000n;
@@ -39,6 +46,14 @@ describe('money', () => {
 
   it('inverts the worked EUR/USD rate back to the source amount', () => {
     expect(convert(10855n, SCALE, EUR_USD)).toBe(10000n);
+  });
+
+  it('scales a major-unit rate by the currency exponents', () => {
+    const jpyUsd = 6_700_000_000n;
+    expect(convertAcross(1_000_000n, jpyUsd, SCALE, 0, 2)).toBe(670_000n);
+    expect(convertAcross(670_000n, SCALE, jpyUsd, 2, 0)).toBe(1_000_000n);
+    expect(convertAcross(1000n, 3_250_000_000_000n, SCALE, 3, 2)).toBe(325n);
+    expect(convertAcross(10000n, EUR_USD, SCALE, 2, 2)).toBe(10855n);
   });
 
   it('formats a rate to 12 decimal places, half away from zero', () => {

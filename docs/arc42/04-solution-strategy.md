@@ -8,7 +8,7 @@ Kafka is a feed of instructions, not a second copy of the balance. We apply a li
 
 If Postgres or the broker blinks, we leave the Kafka message where it is and let Kafka send it again. If the message itself is nonsense, we copy it to the dead-letter topic and only then mark it failed.
 
-Currency conversion happens once, before we take the lock. We store the program amount. Release gives that amount back. We do not ask for a fresh rate on the way out.
+Currency conversion happens once, before we take the lock. The rate is the price of one major unit, scaled by the decimal places of the two currencies, then rounded up. We store the program amount. Release gives that amount back. We do not ask for a fresh rate on the way out.
 
 Prisma holds the schema and the ordinary inserts. The lock is a raw `SELECT … FOR UPDATE`, because that statement should be obvious when someone reads the code. [Why Prisma](09-architecture-decisions.md) explains why we did not switch to hand-written SQL for everything.
 

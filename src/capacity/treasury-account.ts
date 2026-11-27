@@ -165,7 +165,10 @@ async function writeSnapshot(
     }
 
     const locked = await lockProgram(tx, input.programId);
-    if (input.sequence <= asMinor(locked.snapshotSequence)) {
+    if (
+      input.sequence <= asMinor(locked.snapshotSequence) ||
+      watermarkMovedBackwards(locked.snapshotAsOf, input.asOf)
+    ) {
       await saveInbox(
         tx,
         inboxData(input, 'RECONCILIATION', 'IGNORED_STALE', ctx.clock()),
@@ -512,4 +515,8 @@ function sourceReplacement(
     sourceCurrency: source.sourceCurrency,
     ...identityFx(asOf),
   };
+}
+
+function watermarkMovedBackwards(stored: Date | null, incoming: Date): boolean {
+  return stored !== null && incoming.getTime() < stored.getTime();
 }

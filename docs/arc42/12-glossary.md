@@ -11,7 +11,7 @@
 | Idempotency key | The caller's key, 8 to 200 characters. Scoped by who called, the method, and the path |
 | Limit sequence | Treasury's order for limit messages on one program |
 | Snapshot sequence | Treasury's order for full pictures of outstanding invoices. Separate from the limit sequence |
-| `asOf` | The moment the snapshot describes. Anything we did strictly after that moment stays |
+| `asOf` | The moment the snapshot describes. Treasury must already have ingested everything up to that moment. Anything we did strictly after it stays. A later message cannot move this moment backwards |
 | Inbox | One row per treasury event. Applied, ignored because it was old, or failed |
 | Dead letter | The topic where we put a message that can never be applied |
 | Quote | A price check. It does not reserve anything |

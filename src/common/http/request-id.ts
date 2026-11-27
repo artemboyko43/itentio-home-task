@@ -8,8 +8,9 @@ export function resolveRequestId(
 ): string {
   const raw = headers['x-request-id'];
   const incoming = Array.isArray(raw) ? raw[0] : raw;
+  const candidate = incoming?.trim();
   const requestId =
-    incoming && incoming.trim().length > 0 ? incoming.trim() : randomUUID();
+    candidate && /^[\w-]{1,128}$/.test(candidate) ? candidate : randomUUID();
   setHeader('X-Request-Id', requestId);
   return requestId;
 }

@@ -93,7 +93,7 @@ export class CapacityAccountService {
     sourceCurrency: string;
     sourceAmountMinor: bigint;
   }): Promise<QuoteView> {
-    return quoteInvoice(this.prisma, this.fx, input);
+    return quoteInvoice(this.prisma, this.fx, input, this.clock());
   }
 
   release(input: ReleaseReservation): Promise<StoredResponse> {
@@ -108,6 +108,7 @@ export class CapacityAccountService {
         input.sourceCurrency,
         preview.currency,
         input.sourceAmountMinor,
+        this.clock(),
       );
       const result = await reserveInvoice(this.context(), input, quoted);
       this.count('reserved', input.programId);

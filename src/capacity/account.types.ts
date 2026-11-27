@@ -54,6 +54,7 @@ export type LockedProgram = {
   status: 'ACTIVE' | 'SUSPENDED';
   limitSequence: bigint | number | string;
   snapshotSequence: bigint | number | string;
+  snapshotAsOf: Date | null;
   version: number | string;
 };
 

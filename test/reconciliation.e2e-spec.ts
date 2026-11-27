@@ -358,6 +358,45 @@ describe('treasury snapshots (e2e)', () => {
       }),
     ).toBe(0);
   });
+
+  it('ignores a newer snapshot whose asOf is older than the stored watermark', async () => {
+    const programId = await createProgram(http, token, '100');
+    await reserve(http, token, programId, 'A', '30', 'asof-reserve').expect(
+      201,
+    );
+    await handler.handle(
+      snapshot({
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '100',
+        limitSequence: '0',
+        reservations: [{ externalInvoiceId: 'A', programAmountMinor: '30' }],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    const outcome = await handler.handle(
+      snapshot({
+        programId,
+        sequence: '2',
+        asOf: T1,
+        creditLimitMinor: '100',
+        limitSequence: '0',
+        reservations: [],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    expect(outcome).toBe('stale');
+    expect(await reservedTotal(prisma, programId)).toBe(30n);
+    expect(await reservationStatus(prisma, programId, 'A')).toBe('ACTIVE');
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program.snapshotSequence).toBe(1n);
+    expect(program.snapshotAsOf?.getTime()).toBe(T2.getTime());
+  });
 });
 
 function snapshot(input: {

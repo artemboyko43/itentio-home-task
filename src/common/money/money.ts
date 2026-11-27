@@ -42,6 +42,23 @@ export function convert(
   return amount;
 }
 
+export function convertAcross(
+  sourceMinor: bigint,
+  numerator: bigint,
+  denominator: bigint,
+  sourceExponent: number,
+  programExponent: number,
+): bigint {
+  if (!Number.isInteger(sourceExponent) || !Number.isInteger(programExponent)) {
+    throw new Error('convertAcross requires integer currency exponents');
+  }
+  const delta = programExponent - sourceExponent;
+  if (delta >= 0) {
+    return convert(sourceMinor, numerator * 10n ** BigInt(delta), denominator);
+  }
+  return convert(sourceMinor, numerator, denominator * 10n ** BigInt(-delta));
+}
+
 export function formatRate(numerator: bigint, denominator: bigint): string {
   if (numerator <= 0n || denominator <= 0n) {
     throw new Error('formatRate requires a positive rational');

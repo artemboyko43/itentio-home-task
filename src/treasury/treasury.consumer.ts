@@ -5,7 +5,7 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { type Consumer, Kafka } from 'kafkajs';
+import { type Consumer, type ConsumerCrashEvent, Kafka } from 'kafkajs';
 import { Prisma } from '@prisma/client';
 import { DomainException } from '../common/errors/domain.exception';
 import { loadEnv, type Env } from '../config/env';
@@ -28,6 +28,7 @@ export class TreasuryConsumer
   private consumer: Consumer | undefined;
   private ready = false;
   private stopped = false;
+  private wakeSupervisor: (() => void) | undefined;
   private retryDelays: readonly number[] = RETRY_DELAYS_MS;
 
   constructor(
@@ -53,6 +54,7 @@ export class TreasuryConsumer
 
   async onModuleDestroy(): Promise<void> {
     this.stopped = true;
+    this.wake();
     await this.consumer?.disconnect();
   }
 
@@ -176,14 +178,20 @@ export class TreasuryConsumer
       });
       const consumer = kafka.consumer({ groupId: settings.groupId });
       this.consumer = consumer;
+      let abandoned = false;
       consumer.on(consumer.events.GROUP_JOIN, () => {
         this.ready = true;
+        delayMs = 1_000;
       });
       consumer.on(consumer.events.DISCONNECT, () => {
         this.ready = false;
       });
-      consumer.on(consumer.events.CRASH, () => {
+      consumer.on(consumer.events.CRASH, (event: ConsumerCrashEvent) => {
         this.ready = false;
+        if (!event.payload.restart) {
+          abandoned = true;
+          this.wake();
+        }
       });
       try {
         await consumer.connect();
@@ -200,7 +208,12 @@ export class TreasuryConsumer
             );
           },
         });
-        return;
+        await this.waitUntil(() => this.stopped || abandoned);
+        this.ready = false;
+        await consumer.disconnect().catch(() => undefined);
+        if (this.stopped) {
+          return;
+        }
       } catch (error) {
         this.ready = false;
         this.logger.error(messageOf(error));
@@ -208,10 +221,32 @@ export class TreasuryConsumer
         if (this.stopped) {
           return;
         }
-        await sleep(delayMs);
-        delayMs = Math.min(delayMs * 2, 30_000);
       }
+      await sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, 30_000);
     }
+  }
+
+  private waitUntil(done: () => boolean): Promise<void> {
+    if (done()) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.wakeSupervisor = () => {
+        if (done()) {
+          this.wakeSupervisor = undefined;
+          resolve();
+        }
+      };
+      if (done()) {
+        this.wakeSupervisor = undefined;
+        resolve();
+      }
+    });
+  }
+
+  private wake(): void {
+    this.wakeSupervisor?.();
   }
 
   private async attempt<T>(work: () => Promise<T>): Promise<T> {

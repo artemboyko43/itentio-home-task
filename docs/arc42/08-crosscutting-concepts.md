@@ -4,7 +4,7 @@
 
 We store whole minor units as `bigint`. `10000` EUR means 100.00 euro. Callers send and receive those amounts as strings.
 
-A conversion uses a fraction and rounds up, so we never reserve too little. We save the fraction and the time it was quoted. Releasing the invoice uses the saved program amount. Same-currency amounts use a 1:1 fraction and do not look up a rate.
+A conversion uses a major-unit fraction, then scales it by the difference in decimal places, and rounds up. Yen has no decimal places and dollars have two, so ¥1,000,000 (`1000000`) at `0.0067` reserves `670000` USD cents, which is 6,700.00 dollars. We save the fraction and the time it was quoted. Releasing the invoice uses the saved program amount. Same-currency amounts use a 1:1 fraction, the caller's clock, and do not look up a rate.
 
 ## What "saved" means
 

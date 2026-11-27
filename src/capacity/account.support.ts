@@ -158,6 +158,7 @@ export async function lockProgram(
            status,
            limit_sequence AS "limitSequence",
            snapshot_sequence AS "snapshotSequence",
+           snapshot_as_of AS "snapshotAsOf",
            version
     FROM programs
     WHERE id = CAST(${programId} AS uuid)

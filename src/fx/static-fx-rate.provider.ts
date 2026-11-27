@@ -1,7 +1,7 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import { DomainException } from '../common/errors/domain.exception';
-import { assertCurrency } from '../common/money/currency';
-import { RATE_SCALE, convert } from '../common/money/money';
+import { assertCurrency, currencyExponent } from '../common/money/currency';
+import { RATE_SCALE, convertAcross } from '../common/money/money';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   effectiveRate,
@@ -17,6 +17,7 @@ export class StaticFxRateProvider {
     sourceCurrency: string,
     programCurrency: string,
     sourceAmountMinor: bigint,
+    now: Date,
   ): Promise<FxQuote> {
     const source = knownCurrency(sourceCurrency);
     const program = knownCurrency(programCurrency);
@@ -33,7 +34,7 @@ export class StaticFxRateProvider {
         programAmountMinor: sourceAmountMinor,
         numerator: RATE_SCALE,
         denominator: RATE_SCALE,
-        asOf: new Date(),
+        asOf: now,
       };
     }
 
@@ -48,7 +49,7 @@ export class StaticFxRateProvider {
         `No FX rate is available from ${source} to ${program}.`,
       );
     }
-    return this.toQuote(sourceAmountMinor, rate);
+    return this.toQuote(source, program, sourceAmountMinor, rate);
   }
 
   private async findRate(
@@ -70,13 +71,20 @@ export class StaticFxRateProvider {
     };
   }
 
-  private toQuote(sourceAmountMinor: bigint, rate: StoredRate): FxQuote {
+  private toQuote(
+    sourceCurrency: string,
+    programCurrency: string,
+    sourceAmountMinor: bigint,
+    rate: StoredRate,
+  ): FxQuote {
     try {
       return {
-        programAmountMinor: convert(
+        programAmountMinor: convertAcross(
           sourceAmountMinor,
           rate.numerator,
           rate.denominator,
+          currencyExponent(sourceCurrency),
+          currencyExponent(programCurrency),
         ),
         numerator: rate.numerator,
         denominator: rate.denominator,
