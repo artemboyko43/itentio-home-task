@@ -28,6 +28,7 @@ export class TreasuryConsumer
   private consumer: Consumer | undefined;
   private ready = false;
   private stopped = false;
+  private retryDelays: readonly number[] = RETRY_DELAYS_MS;
 
   constructor(
     private readonly handler: TreasuryHandler,
@@ -43,57 +44,11 @@ export class TreasuryConsumer
     return this.ready;
   }
 
-  async onModuleInit(): Promise<void> {
-    if (
-      !this.env.KAFKA_ENABLED ||
-      !this.env.KAFKA_BROKERS ||
-      !this.env.KAFKA_CLIENT_ID ||
-      !this.env.KAFKA_GROUP_ID ||
-      !this.env.KAFKA_CAPACITY_UPDATE_TOPIC ||
-      !this.env.KAFKA_RECONCILIATION_TOPIC
-    ) {
+  onModuleInit(): void {
+    if (!this.brokerSettings()) {
       return;
     }
-    const kafka = new Kafka({
-      clientId: this.env.KAFKA_CLIENT_ID,
-      brokers: this.env.KAFKA_BROKERS.split(','),
-      retry: { retries: 3 },
-    });
-    this.consumer = kafka.consumer({ groupId: this.env.KAFKA_GROUP_ID });
-    const consumer = this.consumer;
-    consumer.on(consumer.events.GROUP_JOIN, () => {
-      this.ready = true;
-    });
-    consumer.on(consumer.events.DISCONNECT, () => {
-      this.ready = false;
-    });
-    consumer.on(consumer.events.CRASH, () => {
-      this.ready = false;
-    });
-    try {
-      await consumer.connect();
-      await consumer.subscribe({
-        topics: [
-          this.env.KAFKA_CAPACITY_UPDATE_TOPIC,
-          this.env.KAFKA_RECONCILIATION_TOPIC,
-        ],
-        fromBeginning: true,
-      });
-      await consumer.run({
-        eachMessage: async ({ topic, message }) => {
-          await this.onMessage(
-            topic,
-            message.value,
-            message.key ? message.key.toString('utf8') : null,
-          );
-        },
-      });
-    } catch (error) {
-      this.ready = false;
-      const message =
-        error instanceof Error ? error.message : 'kafka unreachable';
-      this.logger.error(message);
-    }
+    void this.supervise();
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -139,35 +94,34 @@ export class TreasuryConsumer
         ...snapshotCount(reservationCount),
       });
     } catch (error) {
-      const retryable = isRetryableTreasuryError(error);
-      const code = retryable
-        ? 'RETRY_EXHAUSTED'
-        : error instanceof TreasuryMessageError
-          ? error.code
-          : 'INTERNAL';
+      if (isRetryableTreasuryError(error)) {
+        this.log({
+          eventId,
+          programId,
+          sequence: sequence?.toString(),
+          topic,
+          outcome: 'retry',
+          ...snapshotCount(reservationCount),
+        });
+        throw error;
+      }
+      const code =
+        error instanceof TreasuryMessageError ? error.code : 'INTERNAL';
       const failedEventId =
         error instanceof TreasuryMessageError
           ? (error.eventId ?? eventId)
           : eventId;
-      if (!retryable && failedEventId) {
-        try {
-          await this.handler.markFailed({
-            eventId: failedEventId,
-            topic,
-            programId,
-            sequence,
-            payload: jsonPayload(parsed),
-            error: messageOf(error),
-          });
-        } catch (inboxError) {
-          const inboxMessage =
-            inboxError instanceof Error
-              ? inboxError.message
-              : 'inbox write failed';
-          this.logger.error(inboxMessage);
-        }
-      }
       await this.publishDlq(topic, raw, programId ?? key, code, error);
+      if (failedEventId) {
+        await this.handler.markFailed({
+          eventId: failedEventId,
+          topic,
+          programId,
+          sequence,
+          payload: jsonPayload(parsed),
+          error: messageOf(error),
+        });
+      }
       this.log({
         eventId: failedEventId,
         programId,
@@ -179,14 +133,95 @@ export class TreasuryConsumer
     }
   }
 
+  private brokerSettings(): {
+    brokers: string;
+    clientId: string;
+    groupId: string;
+    topics: [string, string];
+  } | null {
+    const brokers = this.env.KAFKA_BROKERS;
+    const clientId = this.env.KAFKA_CLIENT_ID;
+    const groupId = this.env.KAFKA_GROUP_ID;
+    const updates = this.env.KAFKA_CAPACITY_UPDATE_TOPIC;
+    const reconciliations = this.env.KAFKA_RECONCILIATION_TOPIC;
+    if (
+      !this.env.KAFKA_ENABLED ||
+      !brokers ||
+      !clientId ||
+      !groupId ||
+      !updates ||
+      !reconciliations
+    ) {
+      return null;
+    }
+    return {
+      brokers,
+      clientId,
+      groupId,
+      topics: [updates, reconciliations],
+    };
+  }
+
+  private async supervise(): Promise<void> {
+    let delayMs = 1_000;
+    while (!this.stopped) {
+      const settings = this.brokerSettings();
+      if (!settings) {
+        return;
+      }
+      const kafka = new Kafka({
+        clientId: settings.clientId,
+        brokers: settings.brokers.split(','),
+        retry: { retries: 3 },
+      });
+      const consumer = kafka.consumer({ groupId: settings.groupId });
+      this.consumer = consumer;
+      consumer.on(consumer.events.GROUP_JOIN, () => {
+        this.ready = true;
+      });
+      consumer.on(consumer.events.DISCONNECT, () => {
+        this.ready = false;
+      });
+      consumer.on(consumer.events.CRASH, () => {
+        this.ready = false;
+      });
+      try {
+        await consumer.connect();
+        await consumer.subscribe({
+          topics: settings.topics,
+          fromBeginning: true,
+        });
+        await consumer.run({
+          eachMessage: async ({ topic, message }) => {
+            await this.onMessage(
+              topic,
+              message.value,
+              message.key ? message.key.toString('utf8') : null,
+            );
+          },
+        });
+        return;
+      } catch (error) {
+        this.ready = false;
+        this.logger.error(messageOf(error));
+        await consumer.disconnect().catch(() => undefined);
+        if (this.stopped) {
+          return;
+        }
+        await sleep(delayMs);
+        delayMs = Math.min(delayMs * 2, 30_000);
+      }
+    }
+  }
+
   private async attempt<T>(work: () => Promise<T>): Promise<T> {
     let last: unknown;
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    for (let attempt = 0; attempt <= this.retryDelays.length; attempt++) {
       try {
         return await work();
       } catch (error) {
         last = error;
-        const delay = RETRY_DELAYS_MS[attempt];
+        const delay = this.retryDelays[attempt];
         if (
           !isRetryableTreasuryError(error) ||
           delay === undefined ||
@@ -245,7 +280,9 @@ export function isRetryableTreasuryError(error: unknown): boolean {
   }
   return (
     error instanceof Error &&
-    /timeout|ECONNREFUSED|ECONNRESET|Connection/i.test(error.message)
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|closed the connection|Connection terminated/i.test(
+      error.message,
+    )
   );
 }
 

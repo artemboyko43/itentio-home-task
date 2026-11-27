@@ -40,7 +40,7 @@ import type {
   QuoteView,
   ReservationPage,
   ReservationView,
-} from './reservations.presenter';
+} from '../capacity/reservation-view';
 
 type RequestWithId = { id?: unknown };
 

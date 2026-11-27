@@ -35,7 +35,7 @@ export class TreasuryHandler {
     const existing = await this.prisma.inboxMessage.findUnique({
       where: { eventId: envelope.eventId },
     });
-    if (existing) {
+    if (existing && existing.status !== 'FAILED') {
       return 'duplicate';
     }
     const stored = limitPayload(envelope.payload);

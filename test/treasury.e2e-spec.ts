@@ -270,6 +270,45 @@ describe('treasury limit updates (e2e)', () => {
     expect(program.limitSequence).toBe(0n);
     expect(await prisma.inboxMessage.count({ where: { programId } })).toBe(0);
   });
+
+  it('applies a limit update that was recorded as failed', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const eventId = randomUUID();
+    await handler.markFailed({
+      eventId,
+      topic,
+      programId,
+      sequence: 1n,
+      payload: {
+        currency: 'USD',
+        creditLimitMinor: '150000',
+        status: 'ACTIVE',
+      },
+      error: 'DLQ publisher is not connected',
+    });
+
+    await handler.handle(
+      limitUpdate({
+        programId,
+        sequence: '1',
+        creditLimitMinor: '150000',
+        status: 'ACTIVE',
+        eventId,
+      }),
+      topic,
+    );
+
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program.creditLimitMinor).toBe(150000n);
+    expect(program.limitSequence).toBe(1n);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId },
+    });
+    expect(inbox.status).toBe('APPLIED');
+    expect(inbox.error).toBeNull();
+  });
 });
 
 function limitUpdate(input: {

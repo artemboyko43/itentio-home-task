@@ -91,12 +91,13 @@ model CapacityLedgerEntry {
   actorSubject       String          @map("actor_subject")
   correlationId      String          @map("correlation_id")
   metadata           Json
+  seq                BigInt          @default(autoincrement())
   createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
 
   program     Program      @relation(fields: [programId], references: [id])
   reservation Reservation? @relation(fields: [reservationId], references: [id])
 
-  @@index([programId, createdAt(sort: Desc)])
+  @@index([programId, seq(sort: Desc)])
   @@map("capacity_ledger_entries")
 }
 

@@ -107,4 +107,64 @@ describe('TreasuryConsumer', () => {
       }),
     );
   });
+
+  it('leaves a retryable failure on the topic', async () => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error('db down'), { code: 'P1001' }),
+        ),
+      markFailed: jest.fn(),
+    };
+    const dlq = { publish: jest.fn() };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      new MetricsService(),
+    );
+    (consumer as unknown as { retryDelays: number[] }).retryDelays = [];
+
+    await expect(
+      consumer.onMessage(topic, Buffer.from('{"eventId":"x"}'), null),
+    ).rejects.toThrow(/db down/);
+    expect(dlq.publish).not.toHaveBeenCalled();
+    expect(handler.markFailed).not.toHaveBeenCalled();
+  });
+
+  it('does not mark the inbox failed when the DLQ publish fails', async () => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          new TreasuryMessageError(
+            'CURRENCY_MISMATCH',
+            'Program currency is USD.',
+            eventId,
+          ),
+        ),
+      markFailed: jest.fn(),
+    };
+    const dlq = {
+      publish: jest
+        .fn()
+        .mockRejectedValue(new Error('DLQ publisher is not connected')),
+    };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      new MetricsService(),
+    );
+    const value = Buffer.from(
+      JSON.stringify({
+        eventId,
+        programId: '0f3c1c2e-7b2a-4e3a-9c1d-6b5a8e2f4d10',
+      }),
+    );
+
+    await expect(consumer.onMessage(topic, value, null)).rejects.toThrow(
+      /not connected/,
+    );
+    expect(handler.markFailed).not.toHaveBeenCalled();
+  });
 });
