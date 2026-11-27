@@ -235,6 +235,7 @@ export function replyFromRecord(
   return {
     status: existing.responseStatus,
     body: existing.responseBody as ReservationView,
+    replayed: true,
   };
 }
 

@@ -5,7 +5,7 @@
 | One account service | Math in the controllers and in Kafka | Two formulas will drift |
 | Lock the program row, and also check a version | Either one alone | The lock stops the race. The version fails closed if a future change forgets the lock |
 | Read committed | A stricter isolation level | The lock is what protects the balance |
-| An append-only ledger ordered by `seq` | Sorting only by time | Rows in one transaction share a timestamp |
+| An append-only ledger ordered by `seq` | Sorting only by time | Timestamps in one transaction can differ, and they can also collide |
 | Save the HTTP response in the same transaction | A cache of idempotency keys | A replay returns the original body, including the availability from that moment |
 | Convert before the lock, and store the rate | Convert again on release | Release must give back the amount we actually held |
 | A separate sequence per Kafka topic | One global sequence | A snapshot and a limit change are not one stream |

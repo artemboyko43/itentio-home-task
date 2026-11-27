@@ -13,7 +13,7 @@ export class MetricsService {
   constructor() {
     this.reservations = new Counter({
       name: 'capacity_reservations_total',
-      help: 'Reserve attempts by result',
+      help: 'Reserves saved or refused. A replay of a saved reserve is not counted',
       labelNames: ['result'],
       registers: [this.registry],
     });

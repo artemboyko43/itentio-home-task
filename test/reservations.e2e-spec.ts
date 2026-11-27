@@ -182,6 +182,7 @@ describe('reservations (e2e)', () => {
 
   it('replays the same key and body without a second ledger row', async () => {
     const programId = await createProgram(http, token, '100000');
+    const before = reservedMetric(await metricsText(http));
     const body = invoice('INV-REPLAY', '4000', 'USD');
     const first = await reserve(
       http,
@@ -205,6 +206,7 @@ describe('reservations (e2e)', () => {
         where: { programId, type: 'RESERVE' },
       }),
     ).toBe(1);
+    expect(reservedMetric(await metricsText(http)) - before).toBe(1);
   });
 
   it('rejects the same key when the body changes', async () => {
@@ -831,6 +833,18 @@ function releaseReservation(
     .set('Authorization', `Bearer ${token}`)
     .set('Idempotency-Key', key)
     .send({});
+}
+
+async function metricsText(http: App): Promise<string> {
+  const response = await request(http).get('/metrics').expect(200);
+  return response.text;
+}
+
+function reservedMetric(text: string): number {
+  const match = text.match(
+    /capacity_reservations_total\{result="reserved"\} (\d+(?:\.\d+)?)/,
+  );
+  return match ? Number(match[1]) : 0;
 }
 
 function withConnectionLimit(url: string): string {

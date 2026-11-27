@@ -5,7 +5,7 @@
 | Program | One financing facility. One currency, one credit limit, one reserved total |
 | Minor unit | The smallest piece of a currency. `10000` EUR is 100.00 euro. `10855` USD is 108.55 dollars |
 | Availability | Limit minus what is reserved. It can go negative after treasury cuts the limit |
-| Reservation | One life for an invoice on a program. Release frees the whole amount, and that invoice id cannot be reserved again |
+| Reservation | One life for an invoice on a program. Release frees the whole amount. The API will not reserve that invoice id again. A later snapshot can reopen it |
 | Ledger | The list that explains every change to the reserved total or the limit. Rows are only added |
 | `seq` | The order of ledger rows. A bigger number is newer |
 | Idempotency key | The caller's key, 8 to 200 characters. Scoped by who called, the method, and the path |

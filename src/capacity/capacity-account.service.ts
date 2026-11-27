@@ -111,7 +111,9 @@ export class CapacityAccountService {
         this.clock(),
       );
       const result = await reserveInvoice(this.context(), input, quoted);
-      this.count('reserved', input.programId);
+      if (!result.replayed) {
+        this.count('reserved', input.programId);
+      }
       return result;
     } catch (error) {
       const insufficient =

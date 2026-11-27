@@ -1,4 +1,5 @@
 import { config } from 'dotenv';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Kafka } from 'kafkajs';
 import { loadEnv } from '../src/config/env';
@@ -24,7 +25,11 @@ async function main(): Promise<void> {
     if (!env.KAFKA_ENABLED || !env.KAFKA_BROKERS || !env.KAFKA_CLIENT_ID) {
       throw new Error('KAFKA_ENABLED must be true to publish');
     }
-    const body = JSON.parse(readFileSync(file, 'utf8')) as { programId?: string };
+    const body = JSON.parse(readFileSync(file, 'utf8')) as {
+      programId?: string;
+      eventId?: string;
+    };
+    body.eventId = randomUUID();
     if (programId) {
       body.programId = programId;
     }

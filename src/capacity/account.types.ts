@@ -26,6 +26,7 @@ export type ReserveInvoice = {
 export type StoredResponse = {
   status: number;
   body: ReservationView;
+  replayed?: boolean;
 };
 
 export type ReleaseReservation = {

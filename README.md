@@ -121,7 +121,7 @@ curl -s "localhost:3000/v1/programs/$PROGRAM_ID/availability" \
 
 `reservedMinor` is `"25000000"`. `availableMinor` is `"1175000000"`. The reservation list shows `INV-1` with `origin` `"TREASURY"`.
 
-Publishing either sample a second time changes nothing.
+The script gives each publish a new event id, so the same files work for a second program. Publishing either sample again for this program changes nothing, because that sequence is already stored.
 
 ## How a reserve stays correct
 
@@ -160,10 +160,6 @@ Reserve and release require `Idempotency-Key`. List endpoints take `limit` (defa
 - Releasing part of an invoice. A later financing of the same invoice is a new id.
 - gRPC, GraphQL, and Redis.
 - A real identity provider, Kubernetes, and a treasury service. The script in `scripts/publish-treasury.ts` publishes the files in `samples/`.
-
-## How it is built
-
-The longer notes are in [docs/arc42](docs/arc42/README.md). They are written in the same plain style as this page. If you only open four of them, open "what this is for", "who talks to it", "what actually happens", and "why Prisma".
 
 ## Tests
 

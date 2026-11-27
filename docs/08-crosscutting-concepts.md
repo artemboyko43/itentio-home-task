@@ -17,7 +17,7 @@ A change counts when Postgres commits.
 | A treasury message we can never apply | The original bytes on the dead-letter topic, then an inbox row that says failed |
 | Postgres was briefly down | Nothing new in the database. Kafka still has the message |
 
-You cannot update or delete a ledger row. Tests clear the table with `TRUNCATE`, which the database allows. Order in the ledger is `seq`, not the clock, because every row in one transaction gets the same timestamp.
+You cannot update or delete a ledger row. Tests clear the table with `TRUNCATE`, which the database allows. Order in the ledger is `seq`, not the clock. Each insert takes its own timestamp, so rows written together can differ by a few milliseconds, and two timestamps can also be equal.
 
 Kafka may deliver a message more than once. The inbox key is the event id, so a second copy of an applied event does nothing. A failed event can be applied later. That is how you replay a dead-letter message after a fix.
 
@@ -32,7 +32,7 @@ On a laptop the Kafka producer uses the library default, and the topic has one r
 | The request log | One HTTP call. The token is redacted. The id matches `X-Request-Id` |
 | The error body | The same request id, in problem+json |
 | A ledger row's `correlationId` | The HTTP request id, or the treasury event id |
-| `capacity_reservations_total` | Whether reserves were saved, refused for capacity, or refused for another reason |
+| `capacity_reservations_total` | A reserve that was saved, a refusal for capacity, or another refusal. Replaying a saved reserve does not add to the counter |
 | `capacity_reserve_duration_seconds` | How long reserve took, including refusals |
 | `capacity_treasury_messages_total` | Applied, ignored as stale, or dead-lettered, per topic |
 | `/health/ready` | Database is up, and the consumer has joined when Kafka is on |
@@ -43,6 +43,6 @@ We do not have distributed traces, and nothing pages you when the dead-letter to
 
 ## Login and errors
 
-Tokens are HS256. The issuer is `capacity-service`, the audience is `capacity-api`, and the secret is at least 32 characters. The dev token is `dev-user` for 12 hours, and only if dev tokens are turned on.
+Tokens are HS256. The issuer is `capacity-service`, the audience is `capacity-api`, and the secret is at least 32 characters. Any token with that signature is accepted. The dev-token script mints `dev-user` for 12 hours, and only when dev tokens are turned on. That flag does not change what the API accepts.
 
 Business errors use problem+json and a stable code such as `INSUFFICIENT_CAPACITY`. A 500 does not leak the exception text. A bad treasury payload is not an HTTP error. The consumer treats it as poison.
