@@ -1,0 +1,15 @@
+# 4. The idea in one page
+
+The balance lives in Postgres. `reserved_minor` on the program is a running total of the active reservations. We update it in the same transaction as the reservation and the ledger row. If that transaction rolls back, all three roll back.
+
+The ledger is append-only. You can read it. You cannot edit or delete a row. Rows written in one transaction share a clock time, so we also give each row a `seq` number. Higher means newer.
+
+Kafka is a feed of instructions, not a second copy of the balance. We apply a limit change or a snapshot only when its sequence is newer than the one we already stored. The "we applied this event" row is written in the same database transaction as the balance change.
+
+If Postgres or the broker blinks, we leave the Kafka message where it is and let Kafka send it again. If the message itself is nonsense, we copy it to the dead-letter topic and only then mark it failed.
+
+Currency conversion happens once, before we take the lock. We store the program amount. Release gives that amount back. We do not ask for a fresh rate on the way out.
+
+Prisma holds the schema and the ordinary inserts. The lock is a raw `SELECT … FOR UPDATE`, because that statement should be obvious when someone reads the code. [Why Prisma](09-architecture-decisions.md) explains why we did not switch to hand-written SQL for everything.
+
+When something breaks, you have logs, a request id, three metrics, health checks, and the ledger. We did not add distributed tracing.

@@ -1,10 +1,14 @@
 # capacity-service
 
-Real-time capacity for early-payment financing programs. An approved invoice reserves part of a program's credit limit, and repayment releases that amount. Treasury updates the limit and sends full reservation snapshots over Kafka. The service keeps local reserves that happened after a snapshot's `asOf` and lets treasury own everything up to that instant. Programs and invoices may use different currencies.
+This service answers one question: how much of a financing program is still free?
 
-## Run locally
+An approved invoice takes a slice of the program's credit limit. Repayment puts that slice back. Treasury can change the limit, or send a full list of the invoices it believes are still outstanding. If we reserved or released something after that list was taken, we keep what we did.
 
-Node.js 22 and Docker.
+Money is stored as whole minor units and sent as strings. Ten thousand euro cents (`10000` EUR) reserve `10855` USD cents at the rate shipped with this repo.
+
+## Run it
+
+Node 22 and Docker.
 
 ```bash
 docker compose up -d
@@ -15,64 +19,99 @@ npx prisma db seed
 npm run start:dev
 ```
 
-Postgres is `capacity` / `capacity` on `localhost:5432`. Kafka is `localhost:9092`. The API listens on port 3000. `GET /health/live` and `GET /health/ready` need no token. When `KAFKA_ENABLED=true`, readiness also requires the consumer to have joined the group.
+| | |
+|---|---|
+| API | http://localhost:3000 |
+| Docs | http://localhost:3000/docs |
+| Postgres | `localhost:5432`, user `capacity`, password `capacity`, database `capacity` |
+| Kafka | `localhost:9092` |
 
-Mint a local token (HS256, 12 hours, `sub` `dev-user`):
+Open a second terminal and stay in it for the rest of the walkthrough.
 
 ```bash
+curl -s localhost:3000/health/ready
 export TOKEN="$(npm run --silent dev-token)"
 ```
 
-## Demo script
+Ready looks like `{"status":"ok","checks":{"database":"up","kafka":"up"}}`. Live and metrics need no token. Every `/v1` route does.
 
-Create a USD program with a limit of `1000000000` minor units. Reserve `10000` EUR. The seeded EUR/USD rate is `1.085500000000`, so the program amount is `10855` and availability falls to `999989145`. Release restores `1000000000`.
+The token is a local stand-in for the company login. It lasts 12 hours and the subject is `dev-user`. Any valid token can create a program and release any reservation. This service does not check who owns which program.
+
+## Try it
+
+**1. Open a program.** The limit is `1000000000` minor units, which is 10,000,000.00 USD.
 
 ```bash
 PROGRAM=$(curl -s -X POST localhost:3000/v1/programs \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name":"EU Supply Chain 2026","currency":"USD","creditLimitMinor":"1000000000"}')
-
 PROGRAM_ID=$(node -e "console.log(JSON.parse(process.argv[1]).id)" "$PROGRAM")
+echo "$PROGRAM_ID"
+```
 
+**2. Ask what 100.00 EUR would cost, without reserving it.**
+
+```bash
+curl -s -X POST "localhost:3000/v1/programs/$PROGRAM_ID/quote" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sourceAmountMinor":"10000","sourceCurrency":"EUR"}'
+```
+
+You should see `programAmountMinor` `"10855"`, `fxRate` `"1.085500000000"`, and `sufficient` `true`. Availability is still `1000000000`.
+
+**3. Reserve that invoice.** The key must be 8 to 200 characters. Sending the same key and the same body again returns the same reservation and does not reserve twice.
+
+```bash
 RESERVE=$(curl -s -X POST "localhost:3000/v1/programs/$PROGRAM_ID/reservations" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: demo-reserve-01" \
   -d '{"externalInvoiceId":"INV-2026-0001","sourceAmountMinor":"10000","sourceCurrency":"EUR"}')
-
-node -e "const b=JSON.parse(process.argv[1]); console.log(b.programAmountMinor, b.availableMinor)" "$RESERVE"
-
-curl -s "localhost:3000/v1/programs/$PROGRAM_ID/availability" \
-  -H "Authorization: Bearer $TOKEN"
-
+echo "$RESERVE"
 RESERVATION_ID=$(node -e "console.log(JSON.parse(process.argv[1]).id)" "$RESERVE")
+```
 
+`programAmountMinor` is `"10855"`. `availableMinor` is `"999989145"`.
+
+**4. Release it.** A second release, with a new key, is a success and does not add the money back again.
+
+```bash
 curl -s -X POST "localhost:3000/v1/reservations/$RESERVATION_ID/release" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -H "Idempotency-Key: $(uuidgen)" \
+  -H "Idempotency-Key: demo-release-01" \
   -d '{}'
 
 curl -s "localhost:3000/v1/programs/$PROGRAM_ID/availability" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Expected reserve body: `programAmountMinor` `"10855"`, `availableMinor` `"999989145"`. After release, `availableMinor` is `"1000000000"`.
+Availability is back to `"1000000000"`.
 
-The ledger for that flow is newest first: `RELEASE` of `-10855`, then `RESERVE` of `10855`, then the opening `LIMIT_SET`.
+**5. Read the ledger.** Newest row first: a `RELEASE` of `-10855`, then the `RESERVE` of `10855`, then the `LIMIT_SET` from when the program was created.
 
 ```bash
 curl -s "localhost:3000/v1/programs/$PROGRAM_ID/ledger" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Publish the sample limit update, then the sample snapshot. The API must be running so the consumer can apply them. The update sets the limit to `1200000000` (`availableMinor` `1200000000` while nothing is reserved). The snapshot's `limitSequence` is `1`, the same value the update just stored, so the limit stays `1200000000`. It inserts treasury reservation `INV-1` for `25000000`. Availability becomes `1175000000`.
+**6. Let treasury raise the limit.** The API process has to be the one you started above, so it is listening on Kafka. The publisher prints a KafkaJS warning. Ignore it. The message still arrives.
 
 ```bash
 npx tsx scripts/publish-treasury.ts treasury.capacity.updates \
   ./samples/limit-update.json --program-id "$PROGRAM_ID"
 
+curl -s "localhost:3000/v1/programs/$PROGRAM_ID/availability" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`creditLimitMinor` and `availableMinor` are both `"1200000000"`.
+
+**7. Send a snapshot of outstanding invoices.** This sample says the limit sequence is `1`, which step 6 already applied, so the limit stays `1200000000`. It also says invoice `INV-1` is outstanding for `25000000`. Your EUR invoice was reserved and released after the snapshot's `asOf` (`2026-11-26T10:00:00.000Z`), so it stays released.
+
+```bash
 npx tsx scripts/publish-treasury.ts treasury.capacity.reconciliations \
   ./samples/reconciliation.json --program-id "$PROGRAM_ID"
 
@@ -80,76 +119,55 @@ curl -s "localhost:3000/v1/programs/$PROGRAM_ID/availability" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-`samples/reconciliation.json` has `asOf` `2026-11-26T10:00:00.000Z`. The EUR reserve from this script is after that cut, so the snapshot leaves it released and adds `INV-1`.
+`reservedMinor` is `"25000000"`. `availableMinor` is `"1175000000"`. The reservation list shows `INV-1` with `origin` `"TREASURY"`.
 
-## API
+Publishing either sample a second time changes nothing.
 
-Bearer auth on every `/v1` route. Interactive docs are at `/docs` when `NODE_ENV` is not `production`.
+## How a reserve stays correct
 
-| Method | Path | Success | Notes |
-|---|---|---|---|
-| `POST` | `/v1/programs` | 201 | Create a program |
-| `GET` | `/v1/programs/:programId` | 200 | |
-| `GET` | `/v1/programs/:programId/availability` | 200 | |
-| `POST` | `/v1/programs/:programId/quote` | 200 | Indicative FX preview |
-| `POST` | `/v1/programs/:programId/reservations` | 201 | Requires `Idempotency-Key` |
-| `GET` | `/v1/programs/:programId/reservations` | 200 | `status`, `limit`, `cursor` |
-| `GET` | `/v1/reservations/:reservationId` | 200 | |
-| `POST` | `/v1/reservations/:reservationId/release` | 200 | Requires `Idempotency-Key` |
-| `GET` | `/v1/programs/:programId/ledger` | 200 | Newest first. `limit`, `cursor` |
-| `GET` | `/health/live` | 200 | No auth |
-| `GET` | `/health/ready` | 200 or 503 | No auth |
-| `GET` | `/metrics` | 200 | No auth |
+One program is one database lock. The reserve, the ledger row, and the saved HTTP response commit together. Replaying a request returns the body that was saved, including the availability from that moment.
 
-`Idempotency-Key` is 8 to 200 characters, scoped by actor, method, and path. Amounts are decimal strings. List `limit` defaults to 50 and maxes at 100. The cursor is an opaque base64url of `{ "createdAt", "id" }`.
+A snapshot is treasury's list of what was outstanding at `asOf`. Anything we reserved or released after that time stays as we left it. Treasury owns the past. We own what happened since.
 
-## Consistency
+A cross-currency amount is converted once, with the rate rounded up, and that program amount is what we store. Release gives back that stored amount. It does not ask for a new rate. `10000` EUR in, `10855` USD reserved, `10855` USD back.
 
-Each mutation locks the program row with `SELECT … FOR UPDATE`, then writes the reservation, the ledger row, and the idempotency record in that transaction. `programs.reserved_minor` is updated from the locked value plus the delta.
+A treasury message that cannot be applied is copied to the dead-letter topic, and only then marked failed. If the database or that topic is briefly down, the message stays where it was and Kafka delivers it again. Saved responses and inbox rows are kept, so a replay later still means the same thing.
 
-A snapshot is the full outstanding set as of `asOf`. Rows reserved or released strictly after `asOf` stay as the API left them. Treasury owns the past.
+## Routes
 
-## Money
+| What | Method and path |
+|---|---|
+| Create a program | `POST /v1/programs` |
+| Read it | `GET /v1/programs/:programId` |
+| Availability | `GET /v1/programs/:programId/availability` |
+| Price an invoice, no reserve | `POST /v1/programs/:programId/quote` |
+| Reserve | `POST /v1/programs/:programId/reservations` |
+| List reservations | `GET /v1/programs/:programId/reservations` |
+| One reservation | `GET /v1/reservations/:reservationId` |
+| Release | `POST /v1/reservations/:reservationId/release` |
+| Ledger, newest first | `GET /v1/programs/:programId/ledger` |
+| Process up | `GET /health/live` |
+| Database and Kafka | `GET /health/ready` |
+| Prometheus | `GET /metrics` |
 
-Balances are integer minor units. The API sends and returns them as strings. Cross-currency conversion uses the stored rational and rounds by ceiling, so the program is never under-reserved. Release subtracts the stored program amount and does not request a new rate. `10000` EUR at the seed rate is `10855` USD, and releasing it restores exactly `10855`.
+Reserve and release require `Idempotency-Key`. List endpoints take `limit` (default 50, max 100) and an opaque `cursor`.
 
-## Assumptions
+## Left out on purpose
 
-- Treasury sends one sequence space per program on each topic. The two topics are independent.
-- Snapshot reservation amounts are in the program currency.
-- Clocks are close enough that `reservedAt > asOf` means "not in this snapshot". There is no skew margin.
-- One reservation lifecycle per `(program, externalInvoiceId)`. A released invoice cannot be reserved again under that id.
-- Full release only.
-- Program creation is not idempotent.
-- An idempotent replay returns the original success body, including that moment's `availableMinor`.
-- An empty reconciliation `reservations` array means nothing was outstanding.
-- Snapshot `asOf` is monotonic with `snapshot_sequence`. Overlay uses `asOf`, not `occurredAt`.
-- Treasury message sequences start at 1.
-- Health and metrics are unauthenticated. Business routes are not.
-- The dev JWT is an HS256 stand-in for the platform identity provider.
-- A poison treasury message is quarantined. A later snapshot heals state. DLQ depth is the alert.
-- `reserved_minor` may exceed `credit_limit_minor` after a limit cut. New reserves then fail. Existing ones are not force-released.
+- The invoice approval flow, suppliers, and the payment itself. Callers tell us when to reserve and when to release.
+- Releasing part of an invoice. A later financing of the same invoice is a new id.
+- gRPC, GraphQL, and Redis.
+- A real identity provider, Kubernetes, and a treasury service. The script in `scripts/publish-treasury.ts` publishes the files in `samples/`.
 
-## Out of scope
+## How it is built
 
-- Invoice approval, supplier onboarding, payments, and the repayment ledger. This service stores the reservation.
-- Partial release. A later financing of the same commercial invoice is a new `externalInvoiceId`.
-- gRPC and GraphQL.
-- Redis. Idempotency and availability commit with the balance in Postgres.
-- Outbound Kafka, CQRS read models, and a saga engine.
-- Kubernetes, Terraform, an API gateway, and a real identity provider.
-- A treasury producer. `scripts/publish-treasury.ts` publishes the samples.
+The longer notes are in [docs/arc42](docs/arc42/README.md). They are written in the same plain style as this page. If you only open four of them, open "what this is for", "who talks to it", "what actually happens", and "why Prisma".
 
 ## Tests
 
-Unit tests need no Docker:
-
 ```bash
 npm test
-```
-
-End-to-end tests use the Postgres from Compose. They disable Kafka and call the handler directly. `npm run test:e2e` truncates programs, reservations, ledger rows, idempotency records, and inbox messages.
-
-```bash
 npm run test:e2e
 ```
+
+Unit tests need no Docker. The end-to-end tests use Postgres from Compose, leave Kafka off, and wipe programs, reservations, ledger rows, saved responses, and inbox messages. Run them before the walkthrough, or the program you just created will disappear.
