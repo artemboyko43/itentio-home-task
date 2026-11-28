@@ -1,5 +1,5 @@
 import { ArgumentsHost, BadRequestException, Logger } from '@nestjs/common';
-import { DomainException } from './domain.exception';
+import { CapacityError } from '../../../domain/errors';
 import { INTERNAL_DETAIL } from './problem-details';
 import { ProblemDetailsFilter } from './problem-details.filter';
 
@@ -33,8 +33,7 @@ describe('ProblemDetailsFilter', () => {
 
   it('renders a domain exception as problem+json', () => {
     const { response, body } = capture(
-      new DomainException(
-        409,
+      new CapacityError(
         'INSUFFICIENT_CAPACITY',
         'Insufficient capacity',
         'Limit exceeded.',

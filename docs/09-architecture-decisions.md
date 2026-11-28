@@ -2,7 +2,8 @@
 
 | We chose | Instead of | Because |
 |---|---|---|
-| One account service | Math in the controllers and in Kafka | Two formulas will drift |
+| One set of use cases for HTTP and Kafka | Math in the controllers and in Kafka | Two formulas will drift |
+| Four layers, with a core that has no framework, and ESLint guarding the borders | Folders by technical type, with Prisma and NestJS inside the rules | The rules can be read and tested without a database or Nest. Prisma or Kafka can change without touching a rule. A border that is only a convention erodes; a lint error does not |
 | Lock the program row, and also check a version | Either one alone | The lock stops the race. The version fails closed if a future change forgets the lock |
 | Read committed | A stricter isolation level | The lock is what protects the balance |
 | An append-only ledger ordered by `seq` | Sorting only by time | Timestamps in one transaction can differ, and they can also collide |

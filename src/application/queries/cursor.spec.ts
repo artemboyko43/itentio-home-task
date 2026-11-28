@@ -1,4 +1,4 @@
-import { DomainException } from '../errors/domain.exception';
+import { CapacityError } from '../../domain/errors';
 import {
   decodeCursor,
   decodeLedgerCursor,
@@ -18,7 +18,7 @@ describe('cursor', () => {
   });
 
   it('rejects a cursor that is not the expected payload', () => {
-    expect(() => decodeCursor('not-a-cursor')).toThrow(DomainException);
+    expect(() => decodeCursor('not-a-cursor')).toThrow(CapacityError);
   });
 
   it('round-trips a ledger sequence', () => {
@@ -30,6 +30,6 @@ describe('cursor', () => {
       '2026-11-26T13:13:45.322100Z',
       '1d040be1-e3f9-4400-9739-da87a67cffb6',
     );
-    expect(() => decodeLedgerCursor(reservation)).toThrow(DomainException);
+    expect(() => decodeLedgerCursor(reservation)).toThrow(CapacityError);
   });
 });

@@ -1,5 +1,6 @@
 import type { Producer } from 'kafkajs';
-import { KafkaDlqPublisher, type DlqMessage } from './dlq-publisher';
+import type { DlqMessage } from '../../application/ports/dead-letter';
+import { KafkaDlqPublisher } from './kafka-dlq-publisher';
 
 const kafkaEnv = {
   DATABASE_URL: 'postgresql://capacity:capacity@localhost:5432/capacity',

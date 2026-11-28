@@ -1,5 +1,5 @@
 import { parseSnapshot } from './snapshot';
-import { TreasuryMessageError } from './treasury-message.error';
+import { TreasuryMessageError } from '../../domain/errors';
 
 const eventId = '7c2a9b10-2222-4333-8444-555566667777';
 

@@ -1,14 +1,9 @@
 import { Module } from '@nestjs/common';
 import { LoggerModule } from 'nestjs-pino';
-import { AuthModule } from './common/auth/auth.module';
-import { resolveRequestId } from './common/http/request-id';
-import { HealthModule } from './health/health.module';
-import { LedgerModule } from './ledger/ledger.module';
-import { MetricsModule } from './metrics/metrics.module';
-import { PrismaModule } from './prisma/prisma.module';
-import { ProgramsModule } from './programs/programs.module';
-import { ReservationsModule } from './reservations/reservations.module';
-import { TreasuryModule } from './treasury/treasury.module';
+import { CoreModule } from './bootstrap/core.module';
+import { HttpModule } from './bootstrap/http.module';
+import { TreasuryModule } from './bootstrap/treasury.module';
+import { resolveRequestId } from './interfaces/http/request-id';
 
 @Module({
   imports: [
@@ -20,14 +15,9 @@ import { TreasuryModule } from './treasury/treasury.module';
         customProps: (req) => ({ requestId: req.id }),
       },
     }),
-    PrismaModule,
-    AuthModule,
-    HealthModule,
-    MetricsModule,
-    LedgerModule,
-    ProgramsModule,
-    ReservationsModule,
+    CoreModule,
     TreasuryModule,
+    HttpModule,
   ],
 })
 export class AppModule {}

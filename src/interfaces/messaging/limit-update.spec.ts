@@ -1,5 +1,5 @@
 import { parseEnvelope, parseLimitPayload } from './limit-update';
-import { TreasuryMessageError } from './treasury-message.error';
+import { TreasuryMessageError } from '../../domain/errors';
 
 const eventId = '3b1f0a2c-1111-4222-8333-444455556666';
 const programId = '0f3c1c2e-7b2a-4e3a-9c1d-6b5a8e2f4d10';

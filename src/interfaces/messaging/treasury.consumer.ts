@@ -6,32 +6,26 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { type Consumer, type ConsumerCrashEvent, Kafka } from 'kafkajs';
-import { Prisma } from '@prisma/client';
-import { DomainException } from '../common/errors/domain.exception';
-import { loadEnv, type Env } from '../config/env';
-import { MetricsService } from '../metrics/metrics.service';
-import { DLQ_PUBLISHER, type DlqPublisher } from './dlq-publisher';
+import {
+  ConcurrencyConflict,
+  TransientStoreError,
+} from '../../application/errors';
+import {
+  DLQ_PUBLISHER,
+  type DlqPublisher,
+} from '../../application/ports/dead-letter';
+import { METRICS, type CapacityMetrics } from '../../application/ports/metrics';
+import { CapacityError, TreasuryMessageError } from '../../domain/errors';
+import type { JsonValue } from '../../domain/records';
+import { loadEnv, type Env } from '../../config/env';
 import { readEventId } from './limit-update';
-import { storableJson } from './storable-json';
-import { TreasuryHandler } from './treasury-handler';
-import { TreasuryMessageError } from './treasury-message.error';
+import { payloadObject, TreasuryHandler } from './treasury-handler';
 import type { KafkaReadiness } from './kafka-readiness';
 
 const RETRY_DELAYS_MS = [50, 200, 500];
 const MAX_SEQUENCE = (1n << 63n) - 1n;
-// Connection loss, timeouts, a busy pool, and serialization failures. These
-// say nothing about the message, so it stays on the topic.
-const RETRYABLE_CODES = new Set([
-  '40P01',
-  '40001',
-  'P1001',
-  'P1002',
-  'P1008',
-  'P1017',
-  'P2024',
-  'P2028',
-  'P2034',
-]);
+const TRANSIENT_TEXT =
+  /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|closed the connection|Connection terminated/i;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Injectable()
@@ -49,7 +43,7 @@ export class TreasuryConsumer
   constructor(
     private readonly handler: TreasuryHandler,
     @Inject(DLQ_PUBLISHER) private readonly dlq: DlqPublisher,
-    private readonly metrics: MetricsService,
+    @Inject(METRICS) private readonly metrics: CapacityMetrics,
   ) {}
 
   get enabled(): boolean {
@@ -97,10 +91,10 @@ export class TreasuryConsumer
         this.handler.handle(parsed, topic),
       );
       if (outcome !== 'duplicate') {
-        this.metrics.treasury.inc({
+        this.metrics.countTreasury(
           topic,
-          result: outcome === 'stale' ? 'stale' : 'applied',
-        });
+          outcome === 'stale' ? 'stale' : 'applied',
+        );
       }
       this.log({
         eventId,
@@ -301,7 +295,7 @@ export class TreasuryConsumer
         'x-original-topic': topic,
       },
     });
-    this.metrics.treasury.inc({ topic, result: 'dlq' });
+    this.metrics.countTreasury(topic, 'dlq');
   }
 
   private log(fields: Record<string, unknown>): void {
@@ -309,37 +303,20 @@ export class TreasuryConsumer
   }
 }
 
+// Retry when the moment was wrong: the store could not answer, a conflict
+// outlived its retries, or the broker or network failed. A message whose
+// content cannot work is poison and goes to the dead-letter topic.
 export function isRetryableTreasuryError(error: unknown): boolean {
-  if (
-    error instanceof TreasuryMessageError ||
-    error instanceof DomainException
-  ) {
+  if (error instanceof TreasuryMessageError || error instanceof CapacityError) {
     return false;
   }
-  const code = errorCode(error);
-  if (code !== undefined && RETRYABLE_CODES.has(code)) {
+  if (
+    error instanceof TransientStoreError ||
+    error instanceof ConcurrencyConflict
+  ) {
     return true;
   }
-  return (
-    error instanceof Error &&
-    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|closed the connection|Connection terminated/i.test(
-      error.message,
-    )
-  );
-}
-
-function errorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== 'object') {
-    return undefined;
-  }
-  if ('code' in error && typeof error.code === 'string') {
-    return error.code;
-  }
-  // PrismaClientInitializationError carries its code as errorCode.
-  if ('errorCode' in error && typeof error.errorCode === 'string') {
-    return error.errorCode;
-  }
-  return undefined;
+  return error instanceof Error && TRANSIENT_TEXT.test(error.message);
 }
 
 function messageOf(error: unknown): string {
@@ -387,11 +364,11 @@ function snapshotCount(
     : {};
 }
 
-function jsonPayload(value: unknown): Prisma.InputJsonValue {
+function jsonPayload(value: unknown): { [key: string]: JsonValue } {
   if (!value || typeof value !== 'object' || !('payload' in value)) {
     return {};
   }
-  return storableJson(value.payload);
+  return payloadObject(value.payload);
 }
 
 function sleep(ms: number): Promise<void> {

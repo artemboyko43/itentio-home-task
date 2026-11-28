@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { assertCurrency } from '../common/money/currency';
-import { parseMinor } from '../common/money/money';
-import type { SnapshotReservation } from './reconcile';
-import { TreasuryMessageError } from './treasury-message.error';
+import { TreasuryMessageError } from '../../domain/errors';
+import { assertCurrency } from '../../domain/money/currency';
+import { parseMinor } from '../../domain/money/money';
+import type { SnapshotReservation } from '../../domain/reconciliation/reconcile';
 
 const MAX_RESERVATIONS = 5000;
 const MAX_SEQUENCE = (1n << 63n) - 1n;

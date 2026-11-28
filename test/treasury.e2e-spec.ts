@@ -6,13 +6,16 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
-import { mintDevToken } from '../src/common/auth/mint-dev-token';
+import { mintDevToken } from '../src/interfaces/http/auth/mint-dev-token';
 import { loadEnv } from '../src/config/env';
-import { PrismaService } from '../src/prisma/prisma.service';
-import { DLQ_PUBLISHER, type DlqMessage } from '../src/treasury/dlq-publisher';
-import { TreasuryConsumer } from '../src/treasury/treasury.consumer';
-import { TreasuryHandler } from '../src/treasury/treasury-handler';
-import { TreasuryMessageError } from '../src/treasury/treasury-message.error';
+import { PrismaService } from '../src/infrastructure/persistence/prisma.service';
+import {
+  DLQ_PUBLISHER,
+  type DlqMessage,
+} from '../src/application/ports/dead-letter';
+import { TreasuryConsumer } from '../src/interfaces/messaging/treasury.consumer';
+import { TreasuryHandler } from '../src/interfaces/messaging/treasury-handler';
+import { TreasuryMessageError } from '../src/domain/errors';
 
 loadDotenv({ quiet: true });
 process.env.KAFKA_ENABLED = 'false';
@@ -223,41 +226,33 @@ describe('treasury limit updates (e2e)', () => {
     expect(denied.body).toMatchObject({ code: 'INSUFFICIENT_CAPACITY' });
   });
 
-  it('creates an unknown program from the limit update', async () => {
+  it('dead-letters a limit update for a program we do not hold', async () => {
     const programId = randomUUID();
-    await handler.handle(
-      limitUpdate({
-        programId,
-        sequence: '4',
-        creditLimitMinor: '80000',
-        status: 'ACTIVE',
-      }),
-      topic,
-    );
+    const message = limitUpdate({
+      programId,
+      sequence: '4',
+      creditLimitMinor: '80000',
+      status: 'ACTIVE',
+    });
 
-    const program = await prisma.program.findUniqueOrThrow({
-      where: { id: programId },
-    });
-    expect(program.name).toBe(`Treasury ${programId}`);
-    expect(program.creditLimitMinor).toBe(80000n);
-    expect(program.reservedMinor).toBe(0n);
-    expect(program.limitSequence).toBe(4n);
-    expect(program.snapshotSequence).toBe(0n);
+    await expect(
+      consumer.onMessage(topic, Buffer.from(JSON.stringify(message)), null),
+    ).resolves.toBeUndefined();
 
-    const ledger = await prisma.capacityLedgerEntry.findMany({
-      where: { programId },
+    expect(published).toHaveLength(1);
+    expect(published[0]?.headers['x-error-code']).toBe('PROGRAM_NOT_FOUND');
+    expect(await prisma.program.count({ where: { id: programId } })).toBe(0);
+    expect(
+      await prisma.capacityLedgerEntry.count({ where: { programId } }),
+    ).toBe(0);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
     });
-    expect(ledger).toHaveLength(1);
-    expect(ledger[0]).toMatchObject({
-      type: 'LIMIT_SET',
-      reservedDeltaMinor: 0n,
-      actorSubject: 'treasury',
+    expect(inbox).toMatchObject({
+      status: 'FAILED',
+      eventType: 'LIMIT_UPDATE',
+      error: `Program ${programId} was not found.`,
     });
-    const inbox = await prisma.inboxMessage.findFirstOrThrow({
-      where: { programId },
-    });
-    expect(inbox.status).toBe('APPLIED');
-    expect(inbox.eventType).toBe('LIMIT_UPDATE');
   });
 
   it('rejects a currency mismatch without changing the program', async () => {

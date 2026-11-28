@@ -10,7 +10,7 @@ export type ProblemDetails = {
 
 const TYPE_BASE = 'https://capacity-service.local/problems';
 
-export const INTERNAL_DETAIL = 'The server could not complete the request.';
+export { INTERNAL_DETAIL } from '../../../domain/errors';
 export const UNAUTHENTICATED_DETAIL = 'Missing or invalid access token.';
 
 export function problemType(code: string): string {

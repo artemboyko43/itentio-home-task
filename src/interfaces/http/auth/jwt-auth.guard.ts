@@ -1,8 +1,10 @@
-import { ExecutionContext, Injectable } from '@nestjs/common';
+import {
+  ExecutionContext,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { AuthGuard } from '@nestjs/passport';
-import { UNAUTHENTICATED_DETAIL } from '../errors/problem-details';
-import { DomainException } from '../errors/domain.exception';
 import { IS_PUBLIC } from './public.decorator';
 
 @Injectable()
@@ -27,12 +29,8 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     user: TUser | false | null | undefined,
   ): TUser {
     if (err || !user) {
-      throw new DomainException(
-        401,
-        'UNAUTHENTICATED',
-        'Unauthenticated',
-        UNAUTHENTICATED_DETAIL,
-      );
+      // The problem filter turns every 401 into the same UNAUTHENTICATED body.
+      throw new UnauthorizedException();
     }
     return user;
   }

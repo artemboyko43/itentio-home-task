@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
-import { IsKnownCurrency, IsMinorAmount } from '../../common/money/constraints';
+import { IsKnownCurrency, IsMinorAmount } from '../../money-constraints';
 
 export class CreateProgramDto {
   @ApiProperty({ example: 'EU Supply Chain 2026' })

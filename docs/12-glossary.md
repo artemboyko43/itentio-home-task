@@ -15,3 +15,7 @@
 | Inbox | One row per treasury event. Applied, ignored because it was old, or failed |
 | Dead letter | The topic where we put a message that can never be applied |
 | Quote | A price check. It does not reserve anything |
+| Use case | One thing the service does, such as reserve an invoice or apply a snapshot. It lives in `src/application` |
+| Port | An interface a use case needs from outside, such as `AccountStore`. It lives in `src/application/ports` |
+| Adapter | The code that fills a port with a real tool, such as `PrismaAccountStore`. It lives in `src/infrastructure` |
+| Composition root | The place that decides which adapter fills which port. Here that is `src/bootstrap` |

@@ -3,8 +3,8 @@ import {
   ValidatorConstraint,
   type ValidatorConstraintInterface,
 } from 'class-validator';
-import { assertCurrency } from './currency';
-import { parseMinor } from './money';
+import { assertCurrency } from '../../domain/money/currency';
+import { parseMinor } from '../../domain/money/money';
 
 @ValidatorConstraint({ name: 'minorAmount', async: false })
 export class MinorAmountConstraint implements ValidatorConstraintInterface {

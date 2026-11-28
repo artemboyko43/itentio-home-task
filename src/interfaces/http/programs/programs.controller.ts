@@ -13,11 +13,12 @@ import {
   ApiOkResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { CurrentUser } from '../common/auth/current-user.decorator';
-import type { AuthUser } from '../common/auth/jwt.strategy';
-import { correlationIdFrom } from '../common/http/request-id';
-import { parseMinor } from '../common/money/money';
-import { CapacityAccountService } from '../capacity/capacity-account.service';
+import { OpenProgram } from '../../../application/capacity/open-program';
+import { ProgramQueries } from '../../../application/capacity/program-queries';
+import { parseMinor } from '../../../domain/money/money';
+import { CurrentUser } from '../auth/current-user.decorator';
+import type { AuthUser } from '../auth/jwt.strategy';
+import { correlationIdFrom } from '../request-id';
 import { CreateProgramDto } from './dto/create-program.dto';
 import {
   AvailabilityResponseDto,
@@ -36,7 +37,10 @@ type RequestWithId = { id?: unknown };
 @ApiBearerAuth()
 @Controller('v1/programs')
 export class ProgramsController {
-  constructor(private readonly accounts: CapacityAccountService) {}
+  constructor(
+    private readonly openProgram: OpenProgram,
+    private readonly queries: ProgramQueries,
+  ) {}
 
   @Post()
   @ApiCreatedResponse({ type: ProgramResponseDto })
@@ -45,7 +49,7 @@ export class ProgramsController {
     @CurrentUser() user: AuthUser,
     @Req() request: RequestWithId,
   ): Promise<ProgramView> {
-    const program = await this.accounts.openProgram({
+    const program = await this.openProgram.execute({
       name: body.name,
       currency: body.currency,
       creditLimitMinor: parseMinor(body.creditLimitMinor),
@@ -60,7 +64,7 @@ export class ProgramsController {
   async get(
     @Param('programId', ParseUUIDPipe) programId: string,
   ): Promise<ProgramView> {
-    return presentProgram(await this.accounts.getProgram(programId));
+    return presentProgram(await this.queries.program(programId));
   }
 
   @Get(':programId/availability')
@@ -68,6 +72,6 @@ export class ProgramsController {
   async availability(
     @Param('programId', ParseUUIDPipe) programId: string,
   ): Promise<AvailabilityView> {
-    return presentAvailability(await this.accounts.getProgram(programId));
+    return presentAvailability(await this.queries.program(programId));
   }
 }

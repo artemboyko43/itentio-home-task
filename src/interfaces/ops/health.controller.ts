@@ -1,18 +1,21 @@
 import { Controller, Get, HttpStatus, Inject, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { Public } from '../common/auth/public.decorator';
-import { PrismaService } from '../prisma/prisma.service';
+import {
+  ACCOUNT_STORE,
+  type AccountStore,
+} from '../../application/ports/account-store';
+import { Public } from '../http/auth/public.decorator';
 import {
   KAFKA_READINESS,
   type KafkaReadiness,
-} from '../treasury/kafka-readiness';
+} from '../messaging/kafka-readiness';
 
 type ReadyChecks = { database: 'up' | 'down'; kafka?: 'up' | 'down' };
 
 @Controller('health')
 export class HealthController {
   constructor(
-    private readonly prisma: PrismaService,
+    @Inject(ACCOUNT_STORE) private readonly store: AccountStore,
     @Inject(KAFKA_READINESS) private readonly kafka: KafkaReadiness,
   ) {}
 
@@ -30,7 +33,7 @@ export class HealthController {
   ): Promise<{ status: string; checks: ReadyChecks }> {
     const checks: ReadyChecks = { database: 'up' };
     try {
-      await this.prisma.$queryRaw`SELECT 1`;
+      await this.store.ping();
     } catch {
       checks.database = 'down';
     }

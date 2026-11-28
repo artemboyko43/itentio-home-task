@@ -5,19 +5,11 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { Kafka, type Producer } from 'kafkajs';
-import { loadEnv, type Env } from '../config/env';
-
-export const DLQ_PUBLISHER = Symbol('DLQ_PUBLISHER');
-
-export type DlqMessage = {
-  key: string | null;
-  value: Buffer;
-  headers: Record<string, string>;
-};
-
-export interface DlqPublisher {
-  publish(message: DlqMessage): Promise<void>;
-}
+import type {
+  DlqMessage,
+  DlqPublisher,
+} from '../../application/ports/dead-letter';
+import { loadEnv, type Env } from '../../config/env';
 
 @Injectable()
 export class KafkaDlqPublisher

@@ -1,7 +1,7 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
-import { loadEnv } from '../../config/env';
+import { loadEnv } from '../../../config/env';
 
 export type AuthUser = { sub: string };
 

@@ -1,5 +1,5 @@
 import { PrismaClient } from '@prisma/client';
-import { seedFxRates } from '../src/fx/fx-seed';
+import { seedFxRates } from '../src/infrastructure/fx/fx-seed';
 
 const prisma = new PrismaClient();
 

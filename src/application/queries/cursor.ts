@@ -1,5 +1,4 @@
-import { HttpStatus } from '@nestjs/common';
-import { DomainException } from '../errors/domain.exception';
+import { CapacityError, validationError } from '../../domain/errors';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
@@ -27,15 +26,10 @@ export function decodeLedgerCursor(cursor: string): string {
     }
     return seq;
   } catch (error) {
-    if (error instanceof DomainException) {
+    if (error instanceof CapacityError) {
       throw error;
     }
-    throw new DomainException(
-      HttpStatus.BAD_REQUEST,
-      'VALIDATION_ERROR',
-      'Validation error',
-      'cursor is invalid.',
-    );
+    throw validationError('cursor is invalid.');
   }
 }
 
@@ -70,14 +64,9 @@ export function decodeCursor(cursor: string): {
     }
     return { createdAt, id };
   } catch (error) {
-    if (error instanceof DomainException) {
+    if (error instanceof CapacityError) {
       throw error;
     }
-    throw new DomainException(
-      HttpStatus.BAD_REQUEST,
-      'VALIDATION_ERROR',
-      'Validation error',
-      'cursor is invalid.',
-    );
+    throw validationError('cursor is invalid.');
   }
 }

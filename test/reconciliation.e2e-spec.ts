@@ -6,16 +6,16 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
-import { mintDevToken } from '../src/common/auth/mint-dev-token';
-import { RATE_SCALE } from '../src/common/money/money';
+import { mintDevToken } from '../src/interfaces/http/auth/mint-dev-token';
+import { RATE_SCALE } from '../src/domain/money/money';
 import { loadEnv } from '../src/config/env';
-import { CLOCK } from '../src/capacity/clock';
-import { PrismaService } from '../src/prisma/prisma.service';
-import type { DlqMessage } from '../src/treasury/dlq-publisher';
-import { DLQ_PUBLISHER } from '../src/treasury/dlq-publisher';
-import { RECONCILIATION_TOPIC } from '../src/treasury/treasury-handler';
-import { TreasuryConsumer } from '../src/treasury/treasury.consumer';
-import { TreasuryHandler } from '../src/treasury/treasury-handler';
+import { CLOCK } from '../src/application/ports/clock';
+import { PrismaService } from '../src/infrastructure/persistence/prisma.service';
+import type { DlqMessage } from '../src/application/ports/dead-letter';
+import { DLQ_PUBLISHER } from '../src/application/ports/dead-letter';
+import { RECONCILIATION_TOPIC } from '../src/interfaces/messaging/treasury-handler';
+import { TreasuryConsumer } from '../src/interfaces/messaging/treasury.consumer';
+import { TreasuryHandler } from '../src/interfaces/messaging/treasury-handler';
 
 loadDotenv({ quiet: true });
 process.env.KAFKA_ENABLED = 'false';
@@ -483,30 +483,33 @@ describe('treasury snapshots (e2e)', () => {
     });
   });
 
-  it('creates an unknown program from a snapshot', async () => {
+  it('dead-letters a snapshot for a program we do not hold', async () => {
     const programId = randomUUID();
-    await handler.handle(
-      snapshot({
-        programId,
-        sequence: '1',
-        asOf: T2,
-        creditLimitMinor: '500',
-        limitSequence: '1',
-        reservations: [{ externalInvoiceId: 'X', programAmountMinor: '100' }],
-      }),
+    const message = snapshot({
+      programId,
+      sequence: '1',
+      asOf: T2,
+      creditLimitMinor: '500',
+      limitSequence: '1',
+      reservations: [{ externalInvoiceId: 'X', programAmountMinor: '100' }],
+    });
+
+    await consumer.onMessage(
       RECONCILIATION_TOPIC,
+      Buffer.from(JSON.stringify(message)),
+      programId,
     );
 
-    const program = await prisma.program.findUniqueOrThrow({
-      where: { id: programId },
+    expect(published).toHaveLength(1);
+    expect(published[0]?.headers['x-error-code']).toBe('PROGRAM_NOT_FOUND');
+    expect(await prisma.program.count({ where: { id: programId } })).toBe(0);
+    expect(await prisma.reservation.count({ where: { programId } })).toBe(0);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
     });
-    expect(program).toMatchObject({
-      name: `Treasury ${programId}`,
-      currency: 'USD',
-      creditLimitMinor: 500n,
-      reservedMinor: 100n,
-      limitSequence: 1n,
-      snapshotSequence: 1n,
+    expect(inbox).toMatchObject({
+      status: 'FAILED',
+      eventType: 'RECONCILIATION',
     });
   });
 

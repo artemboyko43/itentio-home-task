@@ -7,7 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { DomainException } from './domain.exception';
+import { CapacityError, type CapacityErrorCode } from '../../../domain/errors';
 import {
   INTERNAL_DETAIL,
   UNAUTHENTICATED_DETAIL,
@@ -50,6 +50,18 @@ const HTTP_PROBLEMS: Record<
   },
 };
 
+// Which HTTP status each business code becomes. The domain does not know.
+const STATUS_BY_CODE: Record<CapacityErrorCode, number> = {
+  VALIDATION_ERROR: HttpStatus.BAD_REQUEST,
+  NOT_FOUND: HttpStatus.NOT_FOUND,
+  PROGRAM_NOT_ACTIVE: HttpStatus.CONFLICT,
+  INVOICE_ALREADY_RESERVED: HttpStatus.CONFLICT,
+  INSUFFICIENT_CAPACITY: HttpStatus.CONFLICT,
+  IDEMPOTENCY_CONFLICT: HttpStatus.CONFLICT,
+  FX_RATE_UNAVAILABLE: HttpStatus.UNPROCESSABLE_ENTITY,
+  INTERNAL: HttpStatus.INTERNAL_SERVER_ERROR,
+};
+
 @Catch()
 export class ProblemDetailsFilter implements ExceptionFilter {
   private readonly logger = new Logger(ProblemDetailsFilter.name);
@@ -69,9 +81,9 @@ export class ProblemDetailsFilter implements ExceptionFilter {
     const instance = requestPath(request.url);
     const requestId = requestIdFrom(request);
 
-    if (exception instanceof DomainException) {
+    if (exception instanceof CapacityError) {
       return problemDetails({
-        status: exception.getStatus(),
+        status: STATUS_BY_CODE[exception.code],
         code: exception.code,
         title: exception.title,
         detail: exception.detail,

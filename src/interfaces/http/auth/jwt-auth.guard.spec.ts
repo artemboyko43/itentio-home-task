@@ -3,14 +3,15 @@ import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { CapacityAccountService } from '../../capacity/capacity-account.service';
-import { DomainException } from '../errors/domain.exception';
-import { HealthController } from '../../health/health.controller';
-import { PrismaService } from '../../prisma/prisma.service';
-import { KAFKA_READINESS } from '../../treasury/kafka-readiness';
-import { ProgramsController } from '../../programs/programs.controller';
+import { OpenProgram } from '../../../application/capacity/open-program';
+import { ProgramQueries } from '../../../application/capacity/program-queries';
+import { ACCOUNT_STORE } from '../../../application/ports/account-store';
+import { AuthModule } from '../../../bootstrap/auth.module';
+import { programNotFound } from '../../../domain/errors';
+import { KAFKA_READINESS } from '../../messaging/kafka-readiness';
+import { HealthController } from '../../ops/health.controller';
+import { ProgramsController } from '../programs/programs.controller';
 import { mintDevToken } from './mint-dev-token';
-import { AuthModule } from './auth.module';
 import { UNAUTHENTICATED_DETAIL } from '../errors/problem-details';
 
 const env = {
@@ -25,11 +26,9 @@ const env = {
 
 describe('JWT auth', () => {
   let app: INestApplication;
-  const prisma = { $queryRaw: jest.fn() };
-  const accounts = {
-    openProgram: jest.fn(),
-    getProgram: jest.fn(),
-  };
+  const store = { ping: jest.fn() };
+  const openProgram = { execute: jest.fn() };
+  const queries = { program: jest.fn() };
   const programId = '00000000-0000-4000-8000-000000000001';
 
   beforeAll(() => {
@@ -37,15 +36,16 @@ describe('JWT auth', () => {
   });
 
   beforeEach(async () => {
-    prisma.$queryRaw.mockReset();
-    accounts.openProgram.mockReset();
-    accounts.getProgram.mockReset();
+    store.ping.mockReset();
+    openProgram.execute.mockReset();
+    queries.program.mockReset();
     const moduleRef = await Test.createTestingModule({
       imports: [AuthModule],
       controllers: [HealthController, ProgramsController],
       providers: [
-        { provide: PrismaService, useValue: prisma },
-        { provide: CapacityAccountService, useValue: accounts },
+        { provide: ACCOUNT_STORE, useValue: store },
+        { provide: OpenProgram, useValue: openProgram },
+        { provide: ProgramQueries, useValue: queries },
         {
           provide: KAFKA_READINESS,
           useValue: { enabled: false, isReady: () => false },
@@ -72,11 +72,11 @@ describe('JWT auth', () => {
       .get('/health/ready')
       .expect(HttpStatus.UNAUTHORIZED);
     expect(response.body).toMatchObject({ code: 'UNAUTHENTICATED' });
-    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(store.ping).not.toHaveBeenCalled();
   });
 
   it('keeps the database-down body off the problem format', async () => {
-    prisma.$queryRaw.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    store.ping.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
 
     await request(app.getHttpServer() as App)
       .get('/health/ready')
@@ -102,18 +102,11 @@ describe('JWT auth', () => {
       detail: UNAUTHENTICATED_DETAIL,
       instance: '/v1/programs',
     });
-    expect(accounts.openProgram).not.toHaveBeenCalled();
+    expect(openProgram.execute).not.toHaveBeenCalled();
   });
 
   it('accepts a dev token and rejects a token for another audience', async () => {
-    accounts.getProgram.mockRejectedValue(
-      new DomainException(
-        HttpStatus.NOT_FOUND,
-        'NOT_FOUND',
-        'Not found',
-        `Program ${programId} was not found.`,
-      ),
-    );
+    queries.program.mockRejectedValue(programNotFound(programId));
     const token = mintDevToken(process.env);
     const http = app.getHttpServer() as App;
 
@@ -125,9 +118,9 @@ describe('JWT auth', () => {
         const body = response.body as { code?: string };
         expect(body.code).toBe('NOT_FOUND');
       });
-    expect(accounts.getProgram).toHaveBeenCalledWith(programId);
+    expect(queries.program).toHaveBeenCalledWith(programId);
 
-    accounts.getProgram.mockClear();
+    queries.program.mockClear();
     const wrongAudience = new JwtService({
       secret: env.JWT_SECRET,
       signOptions: {
@@ -146,6 +139,6 @@ describe('JWT auth', () => {
         const body = response.body as { code?: string };
         expect(body.code).toBe('UNAUTHENTICATED');
       });
-    expect(accounts.getProgram).not.toHaveBeenCalled();
+    expect(queries.program).not.toHaveBeenCalled();
   });
 });

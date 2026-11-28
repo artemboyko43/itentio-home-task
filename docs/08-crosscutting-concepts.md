@@ -31,6 +31,8 @@ A treasury error is either about the message or about the moment. These leave th
 
 Everything else is poison: it goes to the dead-letter topic and the inbox row says failed. An error we do not recognise counts as poison, because a message that can never succeed must not block its partition.
 
+The Prisma adapter makes this decision possible without the consumer knowing Prisma. It turns its own errors into store errors: a unique-key clash becomes `DuplicateKey`, a deadlock or a serialization failure becomes `TransientStoreError('conflict')`, and a lost connection, a timeout, or a busy pool becomes `TransientStoreError('unavailable')`. A use case retries a conflict up to three times. The consumer leaves any `TransientStoreError` on its topic. The list of Prisma and Postgres codes lives in one file, `src/infrastructure/persistence/prisma-errors.ts`.
+
 The inbox row keeps the payload and the error text. Postgres cannot store the character U+0000 in either, so we drop it first. A sequence past 64 bits is not written to the inbox. The row keeps the event id and the reason.
 
 We do not publish business events, so there is no outbox. Saved HTTP responses and inbox rows stay forever in this build. Deleting them would make an old retry look like a new request.
@@ -57,4 +59,4 @@ We do not have distributed traces, and nothing pages you when the dead-letter to
 
 Tokens are HS256. The issuer is `capacity-service`, the audience is `capacity-api`, and the secret is at least 32 characters. Any token with that signature is accepted. The dev-token script mints `dev-user` for 12 hours, and only when dev tokens are turned on. That flag does not change what the API accepts. The same token opens `/health/ready` and `/metrics`. Only `/health/live`, and Swagger outside production, answer without one.
 
-Business errors use problem+json and a stable code such as `INSUFFICIENT_CAPACITY`. A 500 does not leak the exception text. A bad treasury payload is not an HTTP error. The consumer treats it as poison.
+Business errors use problem+json and a stable code such as `INSUFFICIENT_CAPACITY`. The domain raises a `CapacityError` with a code and a sentence, and no HTTP status. The HTTP layer owns one table that turns each code into a status: `VALIDATION_ERROR` is 400, `NOT_FOUND` is 404, `FX_RATE_UNAVAILABLE` is 422, `INTERNAL` is 500, and the other refusals are 409. A 500 does not leak the exception text. A bad treasury payload is not an HTTP error. The consumer treats it as poison.

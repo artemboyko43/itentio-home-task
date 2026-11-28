@@ -166,13 +166,29 @@ A snapshot writes its changes in batches of 1000 rows, so the largest one allowe
 
 Reserve and release require `Idempotency-Key`. List endpoints take `limit` (default 50, max 100) and an opaque `cursor`.
 
+## Code layout
+
+Four layers. Each one may use the layers below it in this list, never the ones above.
+
+```
+src/
+  interfaces/      who calls us: HTTP controllers, auth, the Kafka consumer, health and metrics
+  infrastructure/  what we call: Postgres through Prisma, the dead-letter producer, Prometheus
+  application/     the use cases (reserve, release, apply a snapshot) and the ports they need
+  domain/          the rules: money and FX, program limits, what a snapshot changes
+  bootstrap/       the Nest modules that fill each port with its adapter
+  config/          environment variables
+```
+
+The domain and the application import no framework, no database driver, and no Kafka client. `npm run lint` fails if they do. [The code, by layer](docs/05-building-block-view.md) has the full map and says where new code goes.
+
 ## Assumptions and trade-offs
 
 - **Auth.** Every route needs a bearer token, `/health/ready` and `/metrics` included. Two routes are exceptions. `/health/live` stays open for the liveness probe, and it carries no data. Swagger (`/docs`, `/docs-json`) runs only outside production, as a developer tool. Any valid token may touch any program, because there is no real login system here.
 - **Currencies.** Five are known: USD, EUR, GBP, JPY, and KWD. The rates are static and come from the seed: EUR, GBP, and JPY to USD, and their inverses. There is no cross rate through USD, so a GBP invoice on an EUR program is refused with `FX_RATE_UNAVAILABLE`.
 - **Rounding.** A conversion rounds up, so a program never holds less than the invoice is worth.
 - **Treasury is the source of truth for the past.** A snapshot owns everything up to `asOf`. We keep what we did strictly after it. Treasury must set `asOf` only after it has ingested everything up to that moment.
-- **Treasury can create a program.** A limit update or a snapshot for a program id we do not know creates it, named `Treasury <id>`. A wrong id therefore makes a new, empty program instead of being refused.
+- **Programs come only from our API.** Treasury updates programs we already hold. A limit update or a snapshot for an id we do not know goes to the dead-letter topic with `PROGRAM_NOT_FOUND`, so a wrong id is seen instead of turning into a new program. Treasury has to use the id that `POST /v1/programs` returned.
 - **Treasury rates.** When treasury sets a reservation's amount, the stored rate becomes the ratio of the program amount to the source amount, dated `asOf`. It explains the row. It is not a market rate.
 - **Poison or retry.** A message whose content cannot work goes to the dead-letter topic. An error the database or broker raises for a moment leaves it on the topic. An error we do not recognise is treated as poison, so one bad message cannot block a partition.
 - **Stored text.** Postgres cannot store the character U+0000. It is dropped from a treasury payload before the inbox row is written.

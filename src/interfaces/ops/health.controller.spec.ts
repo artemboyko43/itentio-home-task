@@ -2,17 +2,17 @@ import { HttpStatus, INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types';
-import { PrismaService } from '../prisma/prisma.service';
+import { ACCOUNT_STORE } from '../../application/ports/account-store';
 import {
   KAFKA_READINESS,
   type KafkaReadiness,
-} from '../treasury/kafka-readiness';
+} from '../messaging/kafka-readiness';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
   let app: INestApplication;
-  const prisma = {
-    $queryRaw: jest.fn(),
+  const store = {
+    ping: jest.fn(),
   };
   const kafka: KafkaReadiness = {
     enabled: false,
@@ -20,12 +20,12 @@ describe('HealthController', () => {
   };
 
   beforeEach(async () => {
-    prisma.$queryRaw.mockReset();
+    store.ping.mockReset();
     kafka.enabled = false;
     const moduleRef = await Test.createTestingModule({
       controllers: [HealthController],
       providers: [
-        { provide: PrismaService, useValue: prisma },
+        { provide: ACCOUNT_STORE, useValue: store },
         { provide: KAFKA_READINESS, useValue: kafka },
       ],
     }).compile();
@@ -46,7 +46,7 @@ describe('HealthController', () => {
   });
 
   it('reports ready when the database answers', async () => {
-    prisma.$queryRaw.mockResolvedValueOnce([1]);
+    store.ping.mockResolvedValueOnce([1]);
 
     await request(app.getHttpServer() as App)
       .get('/health/ready')
@@ -55,7 +55,7 @@ describe('HealthController', () => {
   });
 
   it('reports unavailable when the database does not answer', async () => {
-    prisma.$queryRaw.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+    store.ping.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
 
     await request(app.getHttpServer() as App)
       .get('/health/ready')
@@ -64,7 +64,7 @@ describe('HealthController', () => {
   });
 
   it('reports the consumer when Kafka is enabled', async () => {
-    prisma.$queryRaw.mockResolvedValueOnce([1]);
+    store.ping.mockResolvedValueOnce([1]);
     kafka.enabled = true;
 
     await request(app.getHttpServer() as App)

@@ -1,8 +1,12 @@
-import { MetricsService } from '../metrics/metrics.service';
-import type { DlqMessage } from './dlq-publisher';
+import {
+  ConcurrencyConflict,
+  TransientStoreError,
+} from '../../application/errors';
+import type { DlqMessage } from '../../application/ports/dead-letter';
+import { TreasuryMessageError } from '../../domain/errors';
+import { PromMetrics as MetricsService } from '../../infrastructure/observability/prom-metrics';
 import { TreasuryConsumer } from './treasury.consumer';
 import { TreasuryHandler } from './treasury-handler';
-import { TreasuryMessageError } from './treasury-message.error';
 
 const topic = 'treasury.capacity.updates';
 const eventId = '3b1f0a2c-1111-4222-8333-444455556666';
@@ -112,9 +116,7 @@ describe('TreasuryConsumer', () => {
     const handler = {
       handle: jest
         .fn()
-        .mockRejectedValue(
-          Object.assign(new Error('db down'), { code: 'P1001' }),
-        ),
+        .mockRejectedValue(new TransientStoreError('unavailable', 'db down')),
       markFailed: jest.fn(),
     };
     const dlq = { publish: jest.fn() };
@@ -170,41 +172,23 @@ describe('TreasuryConsumer', () => {
     );
   });
 
-  it('strips U+0000 from the payload it records as failed', async () => {
-    const handler = {
-      handle: jest
-        .fn()
-        .mockRejectedValue(
-          new TreasuryMessageError('VALIDATION_ERROR', 'invalid', eventId),
-        ),
-      markFailed: jest.fn().mockResolvedValue(undefined),
-    };
-    const consumer = new TreasuryConsumer(
-      handler as unknown as TreasuryHandler,
-      { publish: jest.fn().mockResolvedValue(undefined) },
-      new MetricsService(),
-    );
-    const value = Buffer.from(
-      JSON.stringify({ eventId, payload: { note: 'a\u0000b' } }),
-    );
-
-    await consumer.onMessage(topic, value, null);
-    expect(handler.markFailed).toHaveBeenCalledWith(
-      expect.objectContaining({ payload: { note: 'ab' } }),
-    );
-  });
-
   it.each([
-    ['a busy connection pool', { code: 'P2028' }],
-    ['an operation timeout', { code: 'P1008' }],
-    ['a client that cannot start', { errorCode: 'P1001' }],
-  ])('leaves %s on the topic', async (_label, fields) => {
+    [
+      'a store that is not answering',
+      new TransientStoreError('unavailable', 'Transaction API error: pool'),
+    ],
+    [
+      'a deadlock that outlived its retries',
+      new TransientStoreError('conflict', 'Transaction API error: deadlock'),
+    ],
+    ['a version conflict', new ConcurrencyConflict()],
+    [
+      'a broker that refused the connection',
+      new Error('Transaction API error: connect ECONNREFUSED'),
+    ],
+  ])('leaves %s on the topic', async (_label, failure) => {
     const handler = {
-      handle: jest
-        .fn()
-        .mockRejectedValue(
-          Object.assign(new Error('Transaction API error'), fields),
-        ),
+      handle: jest.fn().mockRejectedValue(failure),
       markFailed: jest.fn(),
     };
     const dlq = { publish: jest.fn() };
@@ -217,7 +201,7 @@ describe('TreasuryConsumer', () => {
 
     await expect(
       consumer.onMessage(topic, Buffer.from(`{"eventId":"${eventId}"}`), null),
-    ).rejects.toThrow(/Transaction API error/);
+    ).rejects.toBe(failure);
     expect(dlq.publish).not.toHaveBeenCalled();
     expect(handler.markFailed).not.toHaveBeenCalled();
   });

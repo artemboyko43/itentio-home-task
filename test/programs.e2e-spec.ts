@@ -6,8 +6,8 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { loadEnv } from '../src/config/env';
-import { PrismaService } from '../src/prisma/prisma.service';
-import { mintDevToken } from '../src/common/auth/mint-dev-token';
+import { PrismaService } from '../src/infrastructure/persistence/prisma.service';
+import { mintDevToken } from '../src/interfaces/http/auth/mint-dev-token';
 
 loadDotenv({ quiet: true });
 process.env.KAFKA_ENABLED = 'false';

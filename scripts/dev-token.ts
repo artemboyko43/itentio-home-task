@@ -1,5 +1,5 @@
 import { config } from 'dotenv';
-import { mintDevToken } from '../src/common/auth/mint-dev-token';
+import { mintDevToken } from '../src/interfaces/http/auth/mint-dev-token';
 
 config({ quiet: true });
 

@@ -31,7 +31,7 @@ flowchart LR
 | Who | How they reach us | What we do |
 |---|---|---|
 | Approval and repayment | HTTP `/v1` | Reserve, release, and read |
-| Treasury | Two Kafka topics | Apply a message only when its sequence is newer. A message for a program we do not know creates that program |
+| Treasury | Two Kafka topics | Apply a message only when its sequence is newer. A message for a program we do not hold goes to the dead-letter topic |
 | Operators | `/health/live` with no token, `/health/ready` and `/metrics` with a token | No business data on these |
 | Dead-letter topic | `treasury.capacity.dlq` | A copy of a message that can never succeed |
 

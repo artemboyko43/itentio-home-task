@@ -3,7 +3,7 @@ import { IsString, Length, Matches } from 'class-validator';
 import {
   IsKnownCurrency,
   IsPositiveMinorAmount,
-} from '../../common/money/constraints';
+} from '../../money-constraints';
 
 export class ReserveInvoiceDto {
   @ApiProperty({ example: 'INV-2026-0001' })

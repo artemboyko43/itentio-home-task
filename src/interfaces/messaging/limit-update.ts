@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { assertCurrency } from '../common/money/currency';
-import { parseMinor } from '../common/money/money';
-import { TreasuryMessageError } from './treasury-message.error';
+import { TreasuryMessageError } from '../../domain/errors';
+import { assertCurrency } from '../../domain/money/currency';
+import { parseMinor } from '../../domain/money/money';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_SEQUENCE = (1n << 63n) - 1n;

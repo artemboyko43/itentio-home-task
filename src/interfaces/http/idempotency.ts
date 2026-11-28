@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
-import { HttpStatus } from '@nestjs/common';
-import { DomainException } from '../errors/domain.exception';
+import { validationError } from '../../domain/errors';
 
 export function hashRequest(body: unknown): string {
   return createHash('sha256').update(canonicalJson(body), 'utf8').digest('hex');
@@ -11,12 +10,7 @@ export function requireIdempotencyKey(
 ): string {
   const key = Array.isArray(value) ? value[0] : value;
   if (typeof key !== 'string' || key.length < 8 || key.length > 200) {
-    throw new DomainException(
-      HttpStatus.BAD_REQUEST,
-      'VALIDATION_ERROR',
-      'Validation error',
-      'Idempotency-Key must be 8 to 200 characters.',
-    );
+    throw validationError('Idempotency-Key must be 8 to 200 characters.');
   }
   return key;
 }

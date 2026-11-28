@@ -25,10 +25,12 @@ A fast wrong balance is a failure. Correctness comes first. After that, we care 
 | A snapshot of 5000 invoices | Applied in well under the 20-second transaction timeout |
 | A snapshot that changes an invoice's amount | One `ADJUST` row. The stored rate follows the new amount |
 | A snapshot that changes the limit | `LIMIT_SET` comes first in `seq` order |
-| A snapshot for a program we do not know | The program is created with the snapshot's limit |
+| A limit update or a snapshot for a program we do not hold | Dead-lettered with `PROGRAM_NOT_FOUND`, inbox `FAILED`. No program is created |
 | A replay after the FX pair was removed | The saved `201` body |
 | The same key with `"010000"` and then `"10000"` | One reservation |
 | Any `/v1` route, `/health/ready`, or `/metrics` without a token | `401` |
+| The domain or the application imports NestJS, Prisma, Kafka, zod, or an adapter | `npm run lint` fails |
+| A use case runs against an in-memory store | Reserve, release, and snapshot keep the same rules as against Postgres |
 | `/health/live` without a token | `200` |
 | Twenty reserves race a snapshot on one program | All succeed. The reserved total equals the active rows, and every ledger row continues the running total of the one before |
 | Someone runs `UPDATE` or `DELETE` on the ledger | The database refuses, and the rows stay as they were |

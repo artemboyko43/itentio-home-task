@@ -20,12 +20,23 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { CurrentUser } from '../common/auth/current-user.decorator';
-import type { AuthUser } from '../common/auth/jwt.strategy';
-import { hashRequest, requireIdempotencyKey } from '../common/http/idempotency';
-import { correlationIdFrom } from '../common/http/request-id';
-import { formatMinor, parseMinor } from '../common/money/money';
-import { CapacityAccountService } from '../capacity/capacity-account.service';
+import { ProgramQueries } from '../../../application/capacity/program-queries';
+import { QuoteInvoice } from '../../../application/capacity/quote-invoice';
+import { ReleaseReservation } from '../../../application/capacity/release-reservation';
+import {
+  ReserveInvoice,
+  type Reply,
+} from '../../../application/capacity/reserve-invoice';
+import type {
+  QuoteView,
+  ReservationPage,
+  ReservationView,
+} from '../../../application/views';
+import { formatMinor, parseMinor } from '../../../domain/money/money';
+import { CurrentUser } from '../auth/current-user.decorator';
+import type { AuthUser } from '../auth/jwt.strategy';
+import { hashRequest, requireIdempotencyKey } from '../idempotency';
+import { correlationIdFrom } from '../request-id';
 import {
   ListReservationsQueryDto,
   ReleaseReservationDto,
@@ -36,11 +47,6 @@ import {
   QuoteResponseDto,
   ReservationResponseDto,
 } from './dto/reservation.response';
-import type {
-  QuoteView,
-  ReservationPage,
-  ReservationView,
-} from '../capacity/reservation-view';
 
 type RequestWithId = { id?: unknown };
 
@@ -48,7 +54,12 @@ type RequestWithId = { id?: unknown };
 @ApiBearerAuth()
 @Controller()
 export class ReservationsController {
-  constructor(private readonly accounts: CapacityAccountService) {}
+  constructor(
+    private readonly quotes: QuoteInvoice,
+    private readonly reserves: ReserveInvoice,
+    private readonly releases: ReleaseReservation,
+    private readonly queries: ProgramQueries,
+  ) {}
 
   @Post('v1/programs/:programId/quote')
   @HttpCode(HttpStatus.OK)
@@ -57,7 +68,7 @@ export class ReservationsController {
     @Param('programId', ParseUUIDPipe) programId: string,
     @Body() body: QuoteInvoiceDto,
   ): Promise<QuoteView> {
-    return this.accounts.quote({
+    return this.quotes.execute({
       programId,
       sourceCurrency: body.sourceCurrency,
       sourceAmountMinor: parseMinor(body.sourceAmountMinor),
@@ -76,16 +87,20 @@ export class ReservationsController {
     @Res({ passthrough: true }) response: Response,
   ): Promise<ReservationView> {
     const sourceAmountMinor = parseMinor(body.sourceAmountMinor);
-    const result = await this.accounts.reserve({
+    const path = `/v1/programs/${programId}/reservations`;
+    const reply = await this.reserves.execute({
       programId,
       externalInvoiceId: body.externalInvoiceId,
       sourceAmountMinor,
       sourceCurrency: body.sourceCurrency,
       actorSubject: user.sub,
       correlationId: correlationIdFrom(request),
-      idempotencyKey: requireIdempotencyKey(idempotencyKey),
-      method: 'POST',
-      path: `/v1/programs/${programId}/reservations`,
+      idempotency: {
+        actorSubject: user.sub,
+        method: 'POST',
+        path,
+        key: requireIdempotencyKey(idempotencyKey),
+      },
       // Hash the parsed amount, so "010000" and "10000" are one request.
       requestHash: hashRequest({
         externalInvoiceId: body.externalInvoiceId,
@@ -93,8 +108,7 @@ export class ReservationsController {
         sourceCurrency: body.sourceCurrency,
       }),
     });
-    response.status(result.status);
-    return result.body;
+    return send(reply, response);
   }
 
   @Get('v1/programs/:programId/reservations')
@@ -103,7 +117,7 @@ export class ReservationsController {
     @Param('programId', ParseUUIDPipe) programId: string,
     @Query() query: ListReservationsQueryDto,
   ): Promise<ReservationPage> {
-    return this.accounts.listReservations({
+    return this.queries.reservations({
       programId,
       status: query.status,
       limit: query.limit ?? 50,
@@ -123,17 +137,19 @@ export class ReservationsController {
     @Req() request: RequestWithId,
     @Res({ passthrough: true }) response: Response,
   ): Promise<ReservationView> {
-    const result = await this.accounts.release({
+    const reply = await this.releases.execute({
       reservationId,
       actorSubject: user.sub,
       correlationId: correlationIdFrom(request),
-      idempotencyKey: requireIdempotencyKey(idempotencyKey),
-      method: 'POST',
-      path: `/v1/reservations/${reservationId}/release`,
+      idempotency: {
+        actorSubject: user.sub,
+        method: 'POST',
+        path: `/v1/reservations/${reservationId}/release`,
+        key: requireIdempotencyKey(idempotencyKey),
+      },
       requestHash: hashRequest({}),
     });
-    response.status(result.status);
-    return result.body;
+    return send(reply, response);
   }
 
   @Get('v1/reservations/:reservationId')
@@ -141,6 +157,14 @@ export class ReservationsController {
   get(
     @Param('reservationId', ParseUUIDPipe) reservationId: string,
   ): Promise<ReservationView> {
-    return this.accounts.getReservation(reservationId);
+    return this.queries.reservation(reservationId);
   }
+}
+
+// A saved reply keeps its status: a replayed reserve is still 201.
+function send(reply: Reply, response: Response): ReservationView {
+  response.status(
+    reply.outcome === 'created' ? HttpStatus.CREATED : HttpStatus.OK,
+  );
+  return reply.body;
 }

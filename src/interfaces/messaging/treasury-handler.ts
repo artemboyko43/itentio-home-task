@@ -1,48 +1,46 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import {
-  CapacityAccountService,
-  type LimitUpdateOutcome,
-} from '../capacity/capacity-account.service';
-import { loadEnv } from '../config/env';
-import { PrismaService } from '../prisma/prisma.service';
+import type { TreasuryOutcome } from '../../application/retry';
+import { ApplyLimitUpdate } from '../../application/treasury/apply-limit-update';
+import { ApplySnapshot } from '../../application/treasury/apply-snapshot';
+import { TreasuryInbox } from '../../application/treasury/treasury-inbox';
+import type { JsonValue } from '../../domain/records';
+import { loadEnv } from '../../config/env';
 import { parseEnvelope, parseLimitPayload } from './limit-update';
 import { parseSnapshot } from './snapshot';
-import { storableJson, storableText } from './storable-json';
 
 export const RECONCILIATION_TOPIC = 'treasury.capacity.reconciliations';
 
-export type FailedLimitUpdate = {
+export type FailedTreasuryMessage = {
   eventId: string;
   topic: string;
   programId?: string;
   sequence?: bigint;
-  payload: Prisma.InputJsonValue;
+  payload: { [key: string]: JsonValue };
   error: string;
 };
 
+// Turns a parsed treasury message into a use case call. The topic decides
+// which one.
 @Injectable()
 export class TreasuryHandler {
   private readonly reconciliationTopic =
     loadEnv().KAFKA_RECONCILIATION_TOPIC ?? RECONCILIATION_TOPIC;
 
   constructor(
-    private readonly accounts: CapacityAccountService,
-    private readonly prisma: PrismaService,
+    private readonly limitUpdates: ApplyLimitUpdate,
+    private readonly snapshots: ApplySnapshot,
+    private readonly inbox: TreasuryInbox,
   ) {}
 
-  async handle(value: unknown, topic: string): Promise<LimitUpdateOutcome> {
+  async handle(value: unknown, topic: string): Promise<TreasuryOutcome> {
     const envelope = parseEnvelope(value);
-    const existing = await this.prisma.inboxMessage.findUnique({
-      where: { eventId: envelope.eventId },
-    });
-    if (existing && existing.status !== 'FAILED') {
+    if (await this.inbox.alreadyHandled(envelope.eventId)) {
       return 'duplicate';
     }
-    const stored = storableJson(envelope.payload);
+    const payload = payloadObject(envelope.payload);
     if (topic === this.reconciliationTopic) {
       const snapshot = parseSnapshot(envelope.payload, envelope.eventId);
-      return this.accounts.applySnapshot({
+      return this.snapshots.execute({
         eventId: envelope.eventId,
         topic,
         sequence: envelope.sequence,
@@ -53,48 +51,38 @@ export class TreasuryHandler {
         limitSequence: snapshot.limitSequence,
         status: snapshot.status,
         reservations: snapshot.reservations,
-        payload: stored,
+        payload,
       });
     }
-    const payload = parseLimitPayload(envelope.payload, envelope.eventId);
-    return this.accounts.applyLimitUpdate({
+    const limit = parseLimitPayload(envelope.payload, envelope.eventId);
+    return this.limitUpdates.execute({
       eventId: envelope.eventId,
       topic,
       sequence: envelope.sequence,
       programId: envelope.programId,
-      currency: payload.currency,
-      creditLimitMinor: payload.creditLimitMinor,
-      status: payload.status,
-      payload: stored,
+      currency: limit.currency,
+      creditLimitMinor: limit.creditLimitMinor,
+      status: limit.status,
+      payload,
     });
   }
 
-  async markFailed(input: FailedLimitUpdate): Promise<void> {
-    try {
-      await this.prisma.inboxMessage.create({
-        data: {
-          eventId: input.eventId,
-          topic: input.topic,
-          eventType:
-            input.topic === this.reconciliationTopic
-              ? 'RECONCILIATION'
-              : 'LIMIT_UPDATE',
-          sequence: input.sequence,
-          programId: input.programId,
-          status: 'FAILED',
-          error: storableText(input.error).slice(0, 500),
-          payload: storableJson(input.payload),
-          processedAt: new Date(),
-        },
-      });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        return;
-      }
-      throw error;
-    }
+  markFailed(input: FailedTreasuryMessage): Promise<void> {
+    return this.inbox.recordFailed({
+      ...input,
+      eventType:
+        input.topic === this.reconciliationTopic
+          ? 'RECONCILIATION'
+          : 'LIMIT_UPDATE',
+    });
   }
+}
+
+// The payload as an object, or an empty one. It came from JSON.parse, so it
+// holds only JSON values.
+export function payloadObject(value: unknown): { [key: string]: JsonValue } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+  return value as { [key: string]: JsonValue };
 }

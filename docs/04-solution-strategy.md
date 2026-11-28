@@ -10,6 +10,8 @@ If Postgres or the broker blinks, we leave the Kafka message where it is and let
 
 Currency conversion happens once, before we take the lock. The rate is the price of one major unit, scaled by the decimal places of the two currencies, then rounded up. We store the program amount. Release gives that amount back. We do not ask for a fresh rate on the way out.
 
-Prisma holds the schema and the ordinary inserts. The lock is a raw `SELECT … FOR UPDATE`, because that statement should be obvious when someone reads the code. [Why Prisma](09-architecture-decisions.md) explains why we did not switch to hand-written SQL for everything.
+The code is in four layers, and dependencies point inwards. The domain holds the rules: money, limits, and what a snapshot changes. The application holds the use cases, such as reserve, release, and apply a snapshot, and the ports they need. Neither layer imports NestJS, Prisma, Kafka, or zod, and ESLint fails the build if one does. Infrastructure implements the ports with Prisma, Kafka, and prom-client. Interfaces turn an HTTP request or a Kafka message into a use case call. [The code, by layer](05-building-block-view.md) has the map.
+
+Prisma holds the schema and the ordinary inserts. Every SQL statement sits in one adapter, `PrismaAccountStore`. The lock is a raw `SELECT … FOR UPDATE`, because that statement should be obvious when someone reads the code. [Why Prisma](09-architecture-decisions.md) explains why we did not switch to hand-written SQL for everything.
 
 When something breaks, you have logs, a request id, three metrics, health checks, and the ledger. We did not add distributed tracing.

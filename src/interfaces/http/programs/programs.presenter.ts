@@ -1,5 +1,5 @@
-import type { Program } from '@prisma/client';
-import { formatMinor } from '../common/money/money';
+import { formatMinor } from '../../../domain/money/money';
+import type { Program } from '../../../domain/records';
 
 export type ProgramView = {
   id: string;
