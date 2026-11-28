@@ -13,6 +13,8 @@
 | Copy poison to the dead-letter topic, then mark it failed | Mark it failed first | If the copy fails, the next delivery must still be allowed to run |
 | Leave retryable failures on the topic | Dead-letter them after a few hundred milliseconds | A two-second database restart must not drop a "suspend this program" message |
 | No cache in front of the balance | Redis | A cache would be a second balance |
+| Write a snapshot's changes in batches of 1000 rows | One statement per row | 5000 rows one at a time took about 17 seconds, too close to the 20-second transaction timeout, and the program stays locked the whole time |
+| Look for a saved response before quoting FX | Quote first, then check the key inside the lock | A replay must return what we saved, even when the rate is gone. The check inside the lock still settles two requests that arrive together |
 
 ## Why Prisma stays
 

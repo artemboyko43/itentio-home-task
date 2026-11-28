@@ -4,7 +4,13 @@ The stack is NestJS 11, TypeScript, PostgreSQL 16, and Kafka. Amounts are whole 
 
 One program is one database lock. HTTP and Kafka both go through the same account service, so there is only one place that changes a balance.
 
-Health and metrics are open. Every business route needs a bearer token. That token is a local stand-in for the company login. Any valid token can create a program and release any reservation. We do not check who owns which program.
+The task says every endpoint must be authenticated. Every business route needs a bearer token, and so do `/health/ready` and `/metrics`. Prometheus and a readiness probe send the token with each request. Two exceptions are kept on purpose:
+- `/health/live` answers without a token. A liveness probe has to reach the process even when login is broken, and the answer carries no data: only that the process is up.
+- Swagger at `/docs` and `/docs-json` runs only outside production. A browser cannot send a bearer token to open the page. With `NODE_ENV=production` the pages do not exist.
+
+See [what is still rough](11-risks-and-technical-debt.md).
+
+The token is a local stand-in for the company login. Any valid token can create a program and release any reservation. We do not check who owns which program.
 
 Treasury lives somewhere else. We only publish messages that we could not apply, onto a dead-letter topic.
 

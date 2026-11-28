@@ -4,7 +4,9 @@
 
 We store whole minor units as `bigint`. `10000` EUR means 100.00 euro. Callers send and receive those amounts as strings.
 
-A conversion uses a major-unit fraction, then scales it by the difference in decimal places, and rounds up. Yen has no decimal places and dollars have two, so ¥1,000,000 (`1000000`) at `0.0067` reserves `670000` USD cents, which is 6,700.00 dollars. We save the fraction and the time it was quoted. Releasing the invoice uses the saved program amount. Same-currency amounts use a 1:1 fraction, the caller's clock, and do not look up a rate.
+A conversion uses a major-unit fraction, then scales it by the difference in decimal places, and rounds up. Yen has no decimal places and dollars have two, so ¥1,000,000 (`1000000`) at `0.0067` reserves `670000` USD cents, which is 6,700.00 dollars. We save the fraction and the time it was quoted. Releasing the invoice uses the saved program amount. Same-currency amounts use a 1:1 fraction, stamped with the service clock, and do not look up a rate.
+
+Treasury sends program amounts, not rates. When a snapshot inserts a reservation, changes its amount, or names a new source amount, we store the ratio of the two amounts as the rate, dated `asOf`. `25000` EUR held as `27138` USD is stored as `1.085520000000`, so the row still explains itself. A reopen at the same amount keeps the rate that was quoted. With no source amount, the source is the program amount and the rate is 1.
 
 ## What "saved" means
 
@@ -20,6 +22,16 @@ A change counts when Postgres commits.
 You cannot update or delete a ledger row. Tests clear the table with `TRUNCATE`, which the database allows. Order in the ledger is `seq`, not the clock. Each insert takes its own timestamp, so rows written together can differ by a few milliseconds, and two timestamps can also be equal.
 
 Kafka may deliver a message more than once. The inbox key is the event id, so a second copy of an applied event does nothing. A failed event can be applied later. That is how you replay a dead-letter message after a fix.
+
+A treasury error is either about the message or about the moment. These leave the message on its topic, to be delivered again:
+- a lost or refused connection;
+- a timeout;
+- a busy connection pool (`P2024`, `P2028`);
+- a deadlock or a serialization failure.
+
+Everything else is poison: it goes to the dead-letter topic and the inbox row says failed. An error we do not recognise counts as poison, because a message that can never succeed must not block its partition.
+
+The inbox row keeps the payload and the error text. Postgres cannot store the character U+0000 in either, so we drop it first. A sequence past 64 bits is not written to the inbox. The row keeps the event id and the reason.
 
 We do not publish business events, so there is no outbox. Saved HTTP responses and inbox rows stay forever in this build. Deleting them would make an old retry look like a new request.
 
@@ -43,6 +55,6 @@ We do not have distributed traces, and nothing pages you when the dead-letter to
 
 ## Login and errors
 
-Tokens are HS256. The issuer is `capacity-service`, the audience is `capacity-api`, and the secret is at least 32 characters. Any token with that signature is accepted. The dev-token script mints `dev-user` for 12 hours, and only when dev tokens are turned on. That flag does not change what the API accepts.
+Tokens are HS256. The issuer is `capacity-service`, the audience is `capacity-api`, and the secret is at least 32 characters. Any token with that signature is accepted. The dev-token script mints `dev-user` for 12 hours, and only when dev tokens are turned on. That flag does not change what the API accepts. The same token opens `/health/ready` and `/metrics`. Only `/health/live`, and Swagger outside production, answer without one.
 
 Business errors use problem+json and a stable code such as `INSUFFICIENT_CAPACITY`. A 500 does not leak the exception text. A bad treasury payload is not an HTTP error. The consumer treats it as poison.

@@ -18,5 +18,22 @@ A fast wrong balance is a failure. Correctness comes first. After that, we care 
 | Postgres down longer than the short retry | The message stays on its topic |
 | The dead-letter topic cannot be written | No inbox row. Kafka delivers the message again |
 | Kafka down when the process starts | Readiness stays down. The process retries the connection |
+| The dead-letter producer could not connect at startup | The next poison message connects it, then goes to the dead-letter topic |
+| The connection pool is busy for a moment | The message stays on its topic. It is not dead-lettered |
+| A sequence past 64 bits | Dead-lettered once, inbox `FAILED` with no sequence, the consumer moves on |
+| A payload that carries U+0000 | Applied, or marked failed, with the character dropped. It does not loop |
+| A snapshot of 5000 invoices | Applied in well under the 20-second transaction timeout |
+| A snapshot that changes an invoice's amount | One `ADJUST` row. The stored rate follows the new amount |
+| A snapshot that changes the limit | `LIMIT_SET` comes first in `seq` order |
+| A snapshot for a program we do not know | The program is created with the snapshot's limit |
+| A replay after the FX pair was removed | The saved `201` body |
+| The same key with `"010000"` and then `"10000"` | One reservation |
+| Any `/v1` route, `/health/ready`, or `/metrics` without a token | `401` |
+| `/health/live` without a token | `200` |
+| Twenty reserves race a snapshot on one program | All succeed. The reserved total equals the active rows, and every ledger row continues the running total of the one before |
+| Someone runs `UPDATE` or `DELETE` on the ledger | The database refuses, and the rows stay as they were |
+| The reservation list with `?status=ACTIVE` or `RELEASED` | Only those rows. An unknown status is `400` |
+| The service runs with `NODE_ENV=production` | No Swagger pages |
+| A snapshot dated after the service clock | Applied, as [the risks page](11-risks-and-technical-debt.md) says. A later snapshot cannot move `asOf` back |
 
 Tests cover these, except the live "broker is down" case. That one is the reconnect loop and the thrown retryable error.

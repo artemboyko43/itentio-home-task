@@ -44,10 +44,12 @@ flowchart TB
 | `src/capacity/capacity-account.service.ts` | The public methods, and the reserve metrics |
 | `src/capacity/capacity-reads.ts` | Creating a program, lists, quotes |
 | `src/capacity/reservation-account.ts` | Reserve and release |
-| `src/capacity/treasury-account.ts` | Applying a limit update or a snapshot |
+| `src/capacity/treasury-account.ts` | Applying a limit update or a snapshot, and writing a snapshot in batches |
 | `src/capacity/account.support.ts` | The row lock, the inbox, saved HTTP responses, retries |
 | `src/treasury/reconcile.ts` | The pure rules: what a snapshot changes, and when a limit is too old |
-| `src/treasury/treasury.consumer.ts` | The Kafka loop |
+| `src/treasury/treasury.consumer.ts` | The Kafka loop, and which errors are poison and which are retried |
+| `src/treasury/dlq-publisher.ts` | The dead-letter producer. It connects again on demand |
+| `src/treasury/storable-json.ts` | Making a payload safe to store in Postgres |
 | `src/common/money` | Parsing amounts and rounding a conversion up |
 | `src/fx` | The seeded rates |
 

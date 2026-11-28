@@ -6,6 +6,16 @@ An approved invoice takes a slice of the program's credit limit. Repayment puts 
 
 Money is stored as whole minor units and sent as strings. Ten thousand euro cents (`10000` EUR) reserve `10855` USD cents at the rate shipped with this repo.
 
+## The task
+
+> **Program Capacity & Invoice Reservation**
+>
+> A financing program has a total credit limit (e.g. $10,000,000). When an invoice is approved for early payment, it reserves a portion of that capacity. When repaid, the amount is released back. Your task is to implement a module that tracks this in real time — accepting reservations, processing releases, and exposing current availability to clients.
+>
+> Capacity data also flows in from an external treasury system via Kafka, including periodic bulk reconciliation messages that bring a program's full state up to date. Programs and invoices may be denominated in different currencies.
+>
+> All endpoints must be authenticated. The service should be runnable locally. Treat this as production code — if you make assumptions or trade-offs, document them briefly.
+
 ## Run it
 
 Node 22 and Docker.
@@ -29,11 +39,11 @@ npm run start:dev
 Open a second terminal and stay in it for the rest of the walkthrough.
 
 ```bash
-curl -s localhost:3000/health/ready
 export TOKEN="$(npm run --silent dev-token)"
+curl -s localhost:3000/health/ready -H "Authorization: Bearer $TOKEN"
 ```
 
-Ready looks like `{"status":"ok","checks":{"database":"up","kafka":"up"}}`. Live and metrics need no token. Every `/v1` route does.
+Ready looks like `{"status":"ok","checks":{"database":"up","kafka":"up"}}`. Every route needs the token, including readiness and metrics, except two. `/health/live` stays open, so a liveness probe can reach it. It says only that the process answers. Swagger at `/docs` stays open on your laptop, because a browser cannot send a token to open the page. It is turned off in production. See [what is still rough](docs/11-risks-and-technical-debt.md).
 
 The token is a local stand-in for the company login. It lasts 12 hours and the subject is `dev-user`. Any valid token can create a program and release any reservation. This service does not check who owns which program.
 
@@ -127,13 +137,15 @@ The script gives each publish a new event id, so the same files work for a secon
 
 One program is one database lock. The reserve, the ledger row, and the saved HTTP response commit together.
 
-A success is what we save. Replaying it returns that body, including the availability from that moment. A refusal, including not enough capacity, is not saved, so the same key can succeed once the balance allows it.
+A success is what we save. Replaying it returns that body, including the availability from that moment, even if the FX rate or the program has changed since. A refusal, including not enough capacity, is not saved, so the same key can succeed once the balance allows it. The amount is compared after parsing, so `"010000"` and `"10000"` are the same request.
 
 A snapshot is treasury's list of what was outstanding at `asOf`. Treasury has to have ingested everything up to that moment. Anything we reserved or released after that time stays as we left it. A later snapshot cannot move `asOf` backwards.
 
 A cross-currency amount is converted once. The stored rate is the price of one major unit, and the decimal places of the two currencies are applied before we round up. Release gives back the stored program amount. It does not ask for a new rate. `10000` EUR in, `10855` USD reserved, `10855` USD back. `1000000` JPY in, `670000` USD reserved.
 
-A treasury message that cannot be applied is copied to the dead-letter topic, and only then marked failed. If that copy lands and the failure row does not, Kafka delivers the message again, so the dead-letter topic can hold two copies. If the database or that topic is briefly down, the message stays where it was. Saved responses and inbox rows are kept, so a replay later still means the same thing.
+A treasury message that cannot be applied is copied to the dead-letter topic, and only then marked failed. If that copy lands and the failure row does not, Kafka delivers the message again, so the dead-letter topic can hold two copies. If the database or that topic is briefly down, the message stays where it was. That includes a lost connection, a timeout, and a connection pool that is busy for a moment. If Kafka was down when the process started, the dead-letter producer connects on the next message that needs it. Saved responses and inbox rows are kept, so a replay later still means the same thing.
+
+A snapshot writes its changes in batches of 1000 rows, so the largest one allowed, 5000 invoices, applies in well under a second on a laptop.
 
 ## Routes
 
@@ -148,11 +160,25 @@ A treasury message that cannot be applied is copied to the dead-letter topic, an
 | One reservation | `GET /v1/reservations/:reservationId` |
 | Release | `POST /v1/reservations/:reservationId/release` |
 | Ledger, newest first | `GET /v1/programs/:programId/ledger` |
-| Process up | `GET /health/live` |
+| Process up, no token | `GET /health/live` |
 | Database and Kafka | `GET /health/ready` |
 | Prometheus | `GET /metrics` |
 
 Reserve and release require `Idempotency-Key`. List endpoints take `limit` (default 50, max 100) and an opaque `cursor`.
+
+## Assumptions and trade-offs
+
+- **Auth.** Every route needs a bearer token, `/health/ready` and `/metrics` included. Two routes are exceptions. `/health/live` stays open for the liveness probe, and it carries no data. Swagger (`/docs`, `/docs-json`) runs only outside production, as a developer tool. Any valid token may touch any program, because there is no real login system here.
+- **Currencies.** Five are known: USD, EUR, GBP, JPY, and KWD. The rates are static and come from the seed: EUR, GBP, and JPY to USD, and their inverses. There is no cross rate through USD, so a GBP invoice on an EUR program is refused with `FX_RATE_UNAVAILABLE`.
+- **Rounding.** A conversion rounds up, so a program never holds less than the invoice is worth.
+- **Treasury is the source of truth for the past.** A snapshot owns everything up to `asOf`. We keep what we did strictly after it. Treasury must set `asOf` only after it has ingested everything up to that moment.
+- **Treasury can create a program.** A limit update or a snapshot for a program id we do not know creates it, named `Treasury <id>`. A wrong id therefore makes a new, empty program instead of being refused.
+- **Treasury rates.** When treasury sets a reservation's amount, the stored rate becomes the ratio of the program amount to the source amount, dated `asOf`. It explains the row. It is not a market rate.
+- **Poison or retry.** A message whose content cannot work goes to the dead-letter topic. An error the database or broker raises for a moment leaves it on the topic. An error we do not recognise is treated as poison, so one bad message cannot block a partition.
+- **Stored text.** Postgres cannot store the character U+0000. It is dropped from a treasury payload before the inbox row is written.
+- **One invoice, one life.** Release frees the whole amount. A released invoice id cannot be reserved again through the API. A snapshot can reopen it.
+
+[The longer notes](docs/README.md) follow arc42 and explain each of these.
 
 ## Left out on purpose
 

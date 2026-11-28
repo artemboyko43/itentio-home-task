@@ -31,8 +31,8 @@ flowchart LR
 | Who | How they reach us | What we do |
 |---|---|---|
 | Approval and repayment | HTTP `/v1` | Reserve, release, and read |
-| Treasury | Two Kafka topics | Apply a message only when its sequence is newer |
-| Operators | `/health/live`, `/health/ready`, `/metrics` | No business data on these |
+| Treasury | Two Kafka topics | Apply a message only when its sequence is newer. A message for a program we do not know creates that program |
+| Operators | `/health/live` with no token, `/health/ready` and `/metrics` with a token | No business data on these |
 | Dead-letter topic | `treasury.capacity.dlq` | A copy of a message that can never succeed |
 
 We do not approve invoices, pay suppliers, release part of an invoice, or speak gRPC or GraphQL. There is no Redis and no real login system in this repo.
