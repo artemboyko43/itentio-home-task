@@ -16,6 +16,7 @@ import type {
   InboxRecord,
   LockedProgram,
   ProgramChanges,
+  ProgramCursor,
   ReservationCursor,
   SavedReply,
 } from '../ports/account-store';
@@ -94,6 +95,33 @@ export class InMemoryAccountStore implements AccountStore {
 
   findSavedReply(key: IdempotencyKey): Promise<SavedReply | null> {
     return Promise.resolve(this.state.replies.get(replyKey(key)) ?? null);
+  }
+
+  pagePrograms(query: {
+    after?: ProgramCursor;
+    take: number;
+  }): Promise<{ program: Program; cursorCreatedAt: string }[]> {
+    const after = query.after;
+    const rows = [...this.state.programs.values()]
+      .sort(
+        (a, b) =>
+          b.createdAt.getTime() - a.createdAt.getTime() ||
+          (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      )
+      .filter(
+        (row) =>
+          !after ||
+          row.createdAt.toISOString() < after.createdAt ||
+          (row.createdAt.toISOString() === after.createdAt &&
+            row.id < after.id),
+      )
+      .slice(0, query.take);
+    return Promise.resolve(
+      rows.map((program) => ({
+        program,
+        cursorCreatedAt: program.createdAt.toISOString(),
+      })),
+    );
   }
 
   pageReservations(query: {

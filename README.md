@@ -152,6 +152,7 @@ A snapshot writes its changes in batches of 1000 rows, so the largest one allowe
 | What | Method and path |
 |---|---|
 | Create a program | `POST /v1/programs` |
+| List every program, newest first | `GET /v1/programs` |
 | Read it | `GET /v1/programs/:programId` |
 | Availability | `GET /v1/programs/:programId/availability` |
 | Price an invoice, no reserve | `POST /v1/programs/:programId/quote` |

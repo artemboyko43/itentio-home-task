@@ -5,6 +5,7 @@ import {
   ParseUUIDPipe,
   Post,
   Body,
+  Query,
   Req,
 } from '@nestjs/common';
 import {
@@ -20,6 +21,10 @@ import { CurrentUser } from '../auth/current-user.decorator';
 import type { AuthUser } from '../auth/jwt.strategy';
 import { correlationIdFrom } from '../request-id';
 import { CreateProgramDto } from './dto/create-program.dto';
+import {
+  ListProgramsQueryDto,
+  ProgramPageDto,
+} from './dto/list-programs.query';
 import {
   AvailabilityResponseDto,
   ProgramResponseDto,
@@ -57,6 +62,21 @@ export class ProgramsController {
       correlationId: correlationIdFrom(request),
     });
     return presentProgram(program);
+  }
+
+  @Get()
+  @ApiOkResponse({ type: ProgramPageDto })
+  async list(
+    @Query() query: ListProgramsQueryDto,
+  ): Promise<{ data: ProgramView[]; nextCursor: string | null }> {
+    const page = await this.queries.programs({
+      limit: query.limit ?? 50,
+      cursor: query.cursor,
+    });
+    return {
+      data: page.programs.map(presentProgram),
+      nextCursor: page.nextCursor,
+    };
   }
 
   @Get(':programId')

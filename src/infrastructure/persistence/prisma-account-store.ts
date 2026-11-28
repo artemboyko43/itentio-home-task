@@ -9,6 +9,7 @@ import type {
   InboxRecord,
   LockedProgram,
   ProgramChanges,
+  ProgramCursor,
   ReservationCursor,
   SavedReply,
 } from '../../application/ports/account-store';
@@ -81,6 +82,44 @@ export class PrismaAccountStore implements AccountStore {
 
   findSavedReply(key: IdempotencyKey): Promise<SavedReply | null> {
     return mapped(() => readReply(this.prisma, key));
+  }
+
+  pagePrograms(query: {
+    after?: ProgramCursor;
+    take: number;
+  }): Promise<{ program: Program; cursorCreatedAt: string }[]> {
+    return mapped(async () => {
+      const cursorFilter = query.after
+        ? Prisma.sql`WHERE (
+            created_at < CAST(${query.after.createdAt} AS timestamptz)
+            OR (
+              created_at = CAST(${query.after.createdAt} AS timestamptz)
+              AND id < CAST(${query.after.id} AS uuid)
+            )
+          )`
+        : Prisma.empty;
+      const keys = await this.prisma.$queryRaw<
+        { id: string; createdAt: string }[]
+      >`
+        SELECT id,
+               to_char(
+                 created_at AT TIME ZONE 'UTC',
+                 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+               ) AS "createdAt"
+        FROM programs
+        ${cursorFilter}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${query.take}
+      `;
+      const rows = await this.prisma.program.findMany({
+        where: { id: { in: keys.map((key) => key.id) } },
+      });
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      return keys.flatMap((key) => {
+        const program = byId.get(key.id);
+        return program ? [{ program, cursorCreatedAt: key.createdAt }] : [];
+      });
+    });
   }
 
   pageReservations(query: {

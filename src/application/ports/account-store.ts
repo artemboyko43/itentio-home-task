@@ -62,6 +62,7 @@ export type ProgramChanges = Partial<{
 }>;
 
 export type ReservationCursor = { createdAt: string; id: string };
+export type ProgramCursor = { createdAt: string; id: string };
 
 // Every write that changes a balance happens inside one of these.
 export interface AccountTx {
@@ -118,6 +119,11 @@ export interface AccountStore {
   ): Promise<{ reservation: Reservation; program: Program } | null>;
   findSavedReply(key: IdempotencyKey): Promise<SavedReply | null>;
 
+  // Newest first. `cursorCreatedAt` is the row's time at full precision.
+  pagePrograms(query: {
+    after?: ProgramCursor;
+    take: number;
+  }): Promise<{ program: Program; cursorCreatedAt: string }[]>;
   // Newest first. `cursorCreatedAt` is the row's time at full precision.
   pageReservations(query: {
     programId: string;

@@ -32,6 +32,7 @@ A fast wrong balance is a failure. Correctness comes first. After that, we care 
 | The domain or the application imports NestJS, Prisma, Kafka, zod, or an adapter | `npm run lint` fails |
 | A use case runs against an in-memory store | Reserve, release, and snapshot keep the same rules as against Postgres |
 | `/health/live` without a token | `200` |
+| `GET /v1/programs` page by page | Every program once, newest first. A bad cursor or a limit over 100 is `400` |
 | Twenty reserves race a snapshot on one program | All succeed. The reserved total equals the active rows, and every ledger row continues the running total of the one before |
 | Someone runs `UPDATE` or `DELETE` on the ledger | The database refuses, and the rows stay as they were |
 | The reservation list with `?status=ACTIVE` or `RELEASED` | Only those rows. An unknown status is `400` |

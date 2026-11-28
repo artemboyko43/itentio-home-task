@@ -28,6 +28,27 @@ export class ProgramQueries {
     return program;
   }
 
+  // Every program, newest first, a page at a time.
+  async programs(input: {
+    limit: number;
+    cursor?: string;
+  }): Promise<{ programs: Program[]; nextCursor: string | null }> {
+    const after = input.cursor ? decodeCursor(input.cursor) : undefined;
+    const rows = await this.store.pagePrograms({
+      after,
+      take: input.limit + 1,
+    });
+    const page = rows.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      programs: page.map((row) => row.program),
+      nextCursor:
+        rows.length > input.limit && last
+          ? encodeCursor(last.cursorCreatedAt, last.program.id)
+          : null,
+    };
+  }
+
   async reservation(reservationId: string): Promise<ReservationView> {
     const found = await this.store.findReservationWithProgram(reservationId);
     if (!found) {

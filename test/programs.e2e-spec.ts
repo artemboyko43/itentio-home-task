@@ -103,6 +103,7 @@ describe('programs (e2e)', () => {
     const id = '00000000-0000-4000-8000-000000000001';
     const routes: ['get' | 'post', string][] = [
       ['post', '/v1/programs'],
+      ['get', '/v1/programs'],
       ['get', `/v1/programs/${id}`],
       ['get', `/v1/programs/${id}/availability`],
       ['post', `/v1/programs/${id}/quote`],
@@ -121,6 +122,66 @@ describe('programs (e2e)', () => {
         status: 401,
       });
       expect(response.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+    }
+  });
+
+  it('lists every program newest first, a page at a time', async () => {
+    const http = app.getHttpServer() as App;
+    const created: string[] = [];
+    for (const name of ['First', 'Second', 'Third']) {
+      const response = await request(http)
+        .post('/v1/programs')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ ...programBody, name })
+        .expect(201);
+      created.push((response.body as { id: string }).id);
+    }
+
+    const first = await request(http)
+      .get('/v1/programs?limit=2')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const firstPage = first.body as {
+      data: { id: string; name: string; availableMinor: string }[];
+      nextCursor: string | null;
+    };
+    expect(firstPage.data.map((row) => row.name)).toEqual(['Third', 'Second']);
+    expect(firstPage.data[0]).toMatchObject({
+      id: created[2],
+      currency: 'USD',
+      creditLimitMinor: '1000000000',
+      reservedMinor: '0',
+      availableMinor: '1000000000',
+      status: 'ACTIVE',
+    });
+    expect(firstPage.nextCursor).toEqual(expect.any(String));
+
+    const second = await request(http)
+      .get(`/v1/programs?limit=2&cursor=${firstPage.nextCursor}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(second.body).toEqual({
+      data: [expect.objectContaining({ id: created[0], name: 'First' })],
+      nextCursor: null,
+    });
+
+    const all = await request(http)
+      .get('/v1/programs')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(
+      (all.body as { data: { id: string }[] }).data.map((row) => row.id),
+    ).toEqual([...created].reverse());
+  });
+
+  it('refuses a bad cursor and a limit over 100 on the program list', async () => {
+    const http = app.getHttpServer() as App;
+    for (const query of ['?cursor=not-a-cursor', '?limit=101', '?limit=0']) {
+      const response = await request(http)
+        .get(`/v1/programs${query}`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(400);
+      expect(response.body).toMatchObject({ code: 'VALIDATION_ERROR' });
     }
   });
 
