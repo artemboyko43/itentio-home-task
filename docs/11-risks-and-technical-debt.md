@@ -27,3 +27,35 @@ These are real limits. They are fine for this service. They would not be fine if
 | Treasury-set reservations store an implied rate | Treasury sends amounts, not rates | A rate field in the treasury contract, if the rate it used matters |
 
 A large snapshot still holds the program lock until it finishes. We load the active rows, anything released after `asOf`, and the invoices the snapshot names. We do not load every old release. The changes go out in batches of 1000 rows, so the largest snapshot allowed, 5000 invoices, holds the lock for well under a second on a laptop. Raising that limit needs a new measurement against the 20-second transaction timeout.
+
+## Before production
+
+This list turns the rough edges above into work. Tick an item when it is done and the change is in this repo. The order is the order to do them in.
+
+### Before the first deploy
+
+- [ ] **An image for the service.** A multi-stage `Dockerfile` that runs as a non-root user and applies `prisma migrate deploy` before the app starts, plus an `app` service in `docker-compose.yml`. Today only Postgres and Kafka run in containers.
+- [ ] **A real login.** Replace the HS256 shared secret with the company identity provider (OIDC, keys from JWKS). Turn off `AUTH_DEV_TOKEN_ENABLED`.
+- [ ] **Who may touch which program.** Check that the caller may reserve on, release from, or read a program. Today any valid token may touch any program.
+- [ ] **Tokens for the machines.** A long-lived, rotated service token for Prometheus and the readiness probe, or an internal port that only the cluster reaches.
+- [ ] **Production settings.** `NODE_ENV=production`, so Swagger is off. Secrets come from a secret store, not from `.env`.
+- [ ] **Kafka that survives a broker.** Three replicas, `min.insync.replicas=2`, and the producer set to wait for all replicas (`acks=all`).
+- [ ] **Postgres backups.** Point-in-time recovery, and a restore that someone has actually run.
+- [ ] **Alerts.** On the `dlq` counter, consumer lag, readiness down, and the rate of 5xx answers.
+
+### Agree with treasury
+
+- [ ] **The program id.** Treasury sends the id that `POST /v1/programs` returned. A message for any other id is dead-lettered with `PROGRAM_NOT_FOUND`. If treasury must open programs itself, agree an explicit "open program" event instead.
+- [ ] **What `asOf` promises.** Treasury sets `asOf` only after it has ingested everything up to that moment, on a clock close to ours.
+- [ ] **How far in the future `asOf` may be.** Agree a clock skew bound, then refuse snapshots beyond it.
+- [ ] **A dead-letter runbook.** Who looks at the topic, how a fixed message is replayed, and that a copy can arrive twice.
+
+### Soon after
+
+- [ ] **Live FX rates.** A new adapter behind the `FxRateSource` port. The use cases do not change.
+- [ ] **Retention.** Delete inbox rows and saved replies older than a window that is longer than any client retries.
+- [ ] **Logs a machine can read.** Log fields, not one JSON string inside the message.
+- [ ] **Tracing.** A trace that follows a reserve, and one that follows a treasury event id into the ledger.
+- [ ] **Limits on callers.** Rate limiting per caller, and a cap on the request body size.
+- [ ] **Live Kafka in CI.** A job that runs the consumer against a real broker, including the dead-letter path and a start with the broker down.
+- [ ] **A separate consumer.** Run the Kafka consumer as its own process, or give the API a readiness check that ignores Kafka, so a broker problem does not take reservations out of rotation.

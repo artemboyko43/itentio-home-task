@@ -17,5 +17,5 @@ The rest:
 | 7 | [What runs on your machine](07-deployment-view.md) |
 | 8 | [Money, durability, and what you can see when it breaks](08-crosscutting-concepts.md) |
 | 10 | [The cases that must keep working](10-quality-requirements.md) |
-| 11 | [What we know is still rough](11-risks-and-technical-debt.md) |
+| 11 | [What we know is still rough](11-risks-and-technical-debt.md), and [the checklist before production](11-risks-and-technical-debt.md#before-production) |
 | 12 | [Words we use](12-glossary.md) |

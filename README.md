@@ -204,6 +204,8 @@ The domain and the application import no framework, no database driver, and no K
 - gRPC, GraphQL, and Redis.
 - A real identity provider, Kubernetes, and a treasury service. The script in `scripts/publish-treasury.ts` publishes the files in `samples/`.
 
+What is still missing before production, in the order to do it, is the checklist in [Before production](docs/11-risks-and-technical-debt.md#before-production).
+
 ## Tests
 
 ```bash
