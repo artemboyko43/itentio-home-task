@@ -101,7 +101,10 @@ describe('reservations (e2e)', () => {
       actorSubject: 'dev-user',
     });
 
-    const metrics = await request(http).get('/metrics').expect(200);
+    const metrics = await request(http)
+      .get('/metrics')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
     expect(metrics.text).toContain('capacity_reservations_total');
     expect(metrics.text).toContain('result="reserved"');
     expect(metrics.text).toContain('capacity_reserve_duration_seconds');
@@ -180,9 +183,38 @@ describe('reservations (e2e)', () => {
     expect(await prisma.reservation.count()).toBe(1);
   });
 
+  it('says a released invoice was reserved before', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const first = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-REUSE', '1000', 'USD'),
+      'reuse-reserve-01',
+    ).expect(201);
+    await releaseReservation(
+      http,
+      token,
+      (first.body as { id: string }).id,
+      'reuse-release-01',
+    ).expect(200);
+
+    const again = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-REUSE', '1000', 'USD'),
+      'reuse-reserve-02',
+    ).expect(409);
+    expect(again.body).toMatchObject({
+      code: 'INVOICE_ALREADY_RESERVED',
+      detail: expect.stringMatching(/was already reserved/) as unknown,
+    });
+  });
+
   it('replays the same key and body without a second ledger row', async () => {
     const programId = await createProgram(http, token, '100000');
-    const before = reservedMetric(await metricsText(http));
+    const before = reservedMetric(await metricsText(http, token));
     const body = invoice('INV-REPLAY', '4000', 'USD');
     const first = await reserve(
       http,
@@ -206,7 +238,65 @@ describe('reservations (e2e)', () => {
         where: { programId, type: 'RESERVE' },
       }),
     ).toBe(1);
-    expect(reservedMetric(await metricsText(http)) - before).toBe(1);
+    expect(reservedMetric(await metricsText(http, token)) - before).toBe(1);
+  });
+
+  it('treats a zero-padded amount as the same request', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const first = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-PADDED', '04000', 'USD'),
+      'padded-key-01',
+    ).expect(201);
+    const second = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-PADDED', '4000', 'USD'),
+      'padded-key-01',
+    ).expect(201);
+
+    expect(second.body).toEqual(first.body);
+    expect(
+      await prisma.capacityLedgerEntry.count({
+        where: { programId, type: 'RESERVE' },
+      }),
+    ).toBe(1);
+  });
+
+  it('replays a saved reserve after its FX pair is gone', async () => {
+    const programId = await createProgram(http, token, '1000000000');
+    const body = invoice('INV-FX-GONE', '10000', 'EUR');
+    const first = await reserve(
+      http,
+      token,
+      programId,
+      body,
+      'fx-gone-key-01',
+    ).expect(201);
+
+    await prisma.fxRate.delete({
+      where: {
+        baseCurrency_quoteCurrency: {
+          baseCurrency: 'EUR',
+          quoteCurrency: 'USD',
+        },
+      },
+    });
+    try {
+      const replay = await reserve(
+        http,
+        token,
+        programId,
+        body,
+        'fx-gone-key-01',
+      ).expect(201);
+      expect(replay.body).toEqual(first.body);
+    } finally {
+      await seedFxRates(prisma);
+    }
   });
 
   it('rejects the same key when the body changes', async () => {
@@ -253,7 +343,10 @@ describe('reservations (e2e)', () => {
     expect(await prisma.reservation.count()).toBe(0);
     expect(await prisma.idempotencyRecord.count()).toBe(0);
 
-    const metrics = await request(http).get('/metrics').expect(200);
+    const metrics = await request(http)
+      .get('/metrics')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
     expect(metrics.text).toContain('result="insufficient"');
   });
 
@@ -709,6 +802,90 @@ describe('reservations (e2e)', () => {
     expect(invalid.body).toMatchObject({ code: 'VALIDATION_ERROR' });
   });
 
+  it('filters the reservation list by status', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const kept = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-KEPT', '1000', 'USD'),
+      'filter-kept-01',
+    ).expect(201);
+    const gone = await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-GONE', '2000', 'USD'),
+      'filter-gone-01',
+    ).expect(201);
+    await releaseReservation(
+      http,
+      token,
+      (gone.body as { id: string }).id,
+      'filter-release-01',
+    ).expect(200);
+
+    const list = async (query: string): Promise<string[]> => {
+      const response = await request(http)
+        .get(`/v1/programs/${programId}/reservations${query}`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+      return (response.body as { data: { externalInvoiceId: string }[] }).data
+        .map((row) => row.externalInvoiceId)
+        .sort();
+    };
+
+    expect(await list('?status=ACTIVE')).toEqual(['INV-KEPT']);
+    expect(await list('?status=RELEASED')).toEqual(['INV-GONE']);
+    expect(await list('')).toEqual(['INV-GONE', 'INV-KEPT']);
+    expect((kept.body as { status: string }).status).toBe('ACTIVE');
+
+    const invalid = await request(http)
+      .get(`/v1/programs/${programId}/reservations?status=OPEN`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(400);
+    expect(invalid.body).toMatchObject({ code: 'VALIDATION_ERROR' });
+  });
+
+  it('refuses to update or delete a ledger row', async () => {
+    const programId = await createProgram(http, token, '100000');
+    await reserve(
+      http,
+      token,
+      programId,
+      invoice('INV-LEDGER', '1000', 'USD'),
+      'append-only-01',
+    ).expect(201);
+    const before = await prisma.capacityLedgerEntry.findMany({
+      where: { programId },
+      orderBy: { seq: 'asc' },
+    });
+    expect(before).toHaveLength(2);
+
+    await expect(
+      prisma.$executeRaw`
+        UPDATE capacity_ledger_entries
+        SET reserved_delta_minor = 0
+        WHERE program_id = CAST(${programId} AS uuid)
+      `,
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      prisma.$executeRaw`
+        DELETE FROM capacity_ledger_entries
+        WHERE program_id = CAST(${programId} AS uuid)
+      `,
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      prisma.capacityLedgerEntry.deleteMany({ where: { programId } }),
+    ).rejects.toThrow(/append-only/);
+
+    const after = await prisma.capacityLedgerEntry.findMany({
+      where: { programId },
+      orderBy: { seq: 'asc' },
+    });
+    expect(after).toEqual(before);
+  });
+
   it('lists the reserve and the release newest first', async () => {
     const programId = await createProgram(http, token, '1000000000');
     const created = await reserve(
@@ -835,8 +1012,11 @@ function releaseReservation(
     .send({});
 }
 
-async function metricsText(http: App): Promise<string> {
-  const response = await request(http).get('/metrics').expect(200);
+async function metricsText(http: App, token: string): Promise<string> {
+  const response = await request(http)
+    .get('/metrics')
+    .set('Authorization', `Bearer ${token}`)
+    .expect(200);
   return response.text;
 }
 

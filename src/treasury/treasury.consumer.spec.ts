@@ -132,6 +132,96 @@ describe('TreasuryConsumer', () => {
     expect(handler.markFailed).not.toHaveBeenCalled();
   });
 
+  it('dead-letters a sequence past 64 bits once and records no sequence', async () => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          new TreasuryMessageError(
+            'VALIDATION_ERROR',
+            'sequence is invalid.',
+            eventId,
+          ),
+        ),
+      markFailed: jest.fn().mockResolvedValue(undefined),
+    };
+    const dlq = { publish: jest.fn().mockResolvedValue(undefined) };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      new MetricsService(),
+    );
+    const value = Buffer.from(
+      JSON.stringify({
+        eventId,
+        schemaVersion: 1,
+        sequence: '9223372036854775808',
+        programId: '0f3c1c2e-7b2a-4e3a-9c1d-6b5a8e2f4d10',
+        payload: { currency: 'USD' },
+      }),
+    );
+
+    await expect(
+      consumer.onMessage(topic, value, null),
+    ).resolves.toBeUndefined();
+    expect(dlq.publish).toHaveBeenCalledTimes(1);
+    expect(handler.markFailed).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId, sequence: undefined }),
+    );
+  });
+
+  it('strips U+0000 from the payload it records as failed', async () => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          new TreasuryMessageError('VALIDATION_ERROR', 'invalid', eventId),
+        ),
+      markFailed: jest.fn().mockResolvedValue(undefined),
+    };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      { publish: jest.fn().mockResolvedValue(undefined) },
+      new MetricsService(),
+    );
+    const value = Buffer.from(
+      JSON.stringify({ eventId, payload: { note: 'a\u0000b' } }),
+    );
+
+    await consumer.onMessage(topic, value, null);
+    expect(handler.markFailed).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: { note: 'ab' } }),
+    );
+  });
+
+  it.each([
+    ['a busy connection pool', { code: 'P2028' }],
+    ['an operation timeout', { code: 'P1008' }],
+    ['a client that cannot start', { errorCode: 'P1001' }],
+  ])('leaves %s on the topic', async (_label, fields) => {
+    const handler = {
+      handle: jest
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error('Transaction API error'), fields),
+        ),
+      markFailed: jest.fn(),
+    };
+    const dlq = { publish: jest.fn() };
+    const consumer = new TreasuryConsumer(
+      handler as unknown as TreasuryHandler,
+      dlq,
+      new MetricsService(),
+    );
+    (consumer as unknown as { retryDelays: number[] }).retryDelays = [];
+
+    await expect(
+      consumer.onMessage(topic, Buffer.from(`{"eventId":"${eventId}"}`), null),
+    ).rejects.toThrow(/Transaction API error/);
+    expect(dlq.publish).not.toHaveBeenCalled();
+    expect(handler.markFailed).not.toHaveBeenCalled();
+  });
+
   it('does not mark the inbox failed when the DLQ publish fails', async () => {
     const handler = {
       handle: jest

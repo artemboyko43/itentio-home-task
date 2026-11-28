@@ -1,13 +1,12 @@
 import { Controller, Get, Res } from '@nestjs/common';
 import type { Response } from 'express';
-import { Public } from '../common/auth/public.decorator';
 import { MetricsService } from './metrics.service';
 
+// Prometheus sends the bearer token with each scrape.
 @Controller('metrics')
 export class MetricsController {
   constructor(private readonly metrics: MetricsService) {}
 
-  @Public()
   @Get()
   async scrape(
     @Res({ passthrough: true }) response: Response,

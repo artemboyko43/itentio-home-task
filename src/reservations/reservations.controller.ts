@@ -24,7 +24,7 @@ import { CurrentUser } from '../common/auth/current-user.decorator';
 import type { AuthUser } from '../common/auth/jwt.strategy';
 import { hashRequest, requireIdempotencyKey } from '../common/http/idempotency';
 import { correlationIdFrom } from '../common/http/request-id';
-import { parseMinor } from '../common/money/money';
+import { formatMinor, parseMinor } from '../common/money/money';
 import { CapacityAccountService } from '../capacity/capacity-account.service';
 import {
   ListReservationsQueryDto,
@@ -75,19 +75,21 @@ export class ReservationsController {
     @Req() request: RequestWithId,
     @Res({ passthrough: true }) response: Response,
   ): Promise<ReservationView> {
+    const sourceAmountMinor = parseMinor(body.sourceAmountMinor);
     const result = await this.accounts.reserve({
       programId,
       externalInvoiceId: body.externalInvoiceId,
-      sourceAmountMinor: parseMinor(body.sourceAmountMinor),
+      sourceAmountMinor,
       sourceCurrency: body.sourceCurrency,
       actorSubject: user.sub,
       correlationId: correlationIdFrom(request),
       idempotencyKey: requireIdempotencyKey(idempotencyKey),
       method: 'POST',
       path: `/v1/programs/${programId}/reservations`,
+      // Hash the parsed amount, so "010000" and "10000" are one request.
       requestHash: hashRequest({
         externalInvoiceId: body.externalInvoiceId,
-        sourceAmountMinor: body.sourceAmountMinor,
+        sourceAmountMinor: formatMinor(sourceAmountMinor),
         sourceCurrency: body.sourceCurrency,
       }),
     });

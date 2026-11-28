@@ -67,11 +67,20 @@ describe('JWT auth', () => {
       .expect({ status: 'ok' });
   });
 
+  it('rejects readiness without a token', async () => {
+    const response = await request(app.getHttpServer() as App)
+      .get('/health/ready')
+      .expect(HttpStatus.UNAUTHORIZED);
+    expect(response.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+  });
+
   it('keeps the database-down body off the problem format', async () => {
     prisma.$queryRaw.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
 
     await request(app.getHttpServer() as App)
       .get('/health/ready')
+      .set('Authorization', `Bearer ${mintDevToken(process.env)}`)
       .expect(HttpStatus.SERVICE_UNAVAILABLE)
       .expect({ status: 'unavailable', checks: { database: 'down' } });
   });

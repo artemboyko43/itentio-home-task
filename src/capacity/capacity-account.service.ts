@@ -25,6 +25,7 @@ import {
   requireProgram,
 } from './capacity-reads';
 import {
+  findSavedReply,
   releaseReservation as releaseStored,
   reserveInvoice,
 } from './reservation-account';
@@ -103,6 +104,11 @@ export class CapacityAccountService {
   async reserve(input: ReserveInvoice): Promise<StoredResponse> {
     const stop = this.metrics.reserveDuration.startTimer();
     try {
+      // A replay must not depend on today's FX rate or program state.
+      const saved = await findSavedReply(this.context(), input);
+      if (saved) {
+        return saved;
+      }
       const preview = await requireProgram(this.prisma, input.programId);
       const quoted = await this.fx.quote(
         input.sourceCurrency,

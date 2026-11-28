@@ -9,6 +9,8 @@ import { configureApp } from '../src/app.setup';
 import { mintDevToken } from '../src/common/auth/mint-dev-token';
 import { loadEnv } from '../src/config/env';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { DLQ_PUBLISHER, type DlqMessage } from '../src/treasury/dlq-publisher';
+import { TreasuryConsumer } from '../src/treasury/treasury.consumer';
 import { TreasuryHandler } from '../src/treasury/treasury-handler';
 import { TreasuryMessageError } from '../src/treasury/treasury-message.error';
 
@@ -27,23 +29,35 @@ describe('treasury limit updates (e2e)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let handler: TreasuryHandler;
+  let consumer: TreasuryConsumer;
   let token: string;
   let http: App;
+  const published: DlqMessage[] = [];
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(DLQ_PUBLISHER)
+      .useValue({
+        publish: (message: DlqMessage) => {
+          published.push(message);
+          return Promise.resolve();
+        },
+      })
+      .compile();
     app = moduleRef.createNestApplication();
     configureApp(app, env);
     await app.init();
     prisma = app.get(PrismaService);
     handler = app.get(TreasuryHandler);
+    consumer = app.get(TreasuryConsumer);
     token = mintDevToken(process.env);
     http = app.getHttpServer() as App;
   });
 
   beforeEach(async () => {
+    published.length = 0;
     await prisma.$executeRawUnsafe(
       `TRUNCATE programs, reservations, capacity_ledger_entries,
               idempotency_records, inbox_messages RESTART IDENTITY CASCADE`,
@@ -308,6 +322,75 @@ describe('treasury limit updates (e2e)', () => {
     });
     expect(inbox.status).toBe('APPLIED');
     expect(inbox.error).toBeNull();
+  });
+
+  it('records a sequence past 64 bits as failed once and moves on', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const message = limitUpdate({
+      programId,
+      sequence: '9223372036854775808',
+      creditLimitMinor: '150000',
+      status: 'ACTIVE',
+    });
+
+    await expect(
+      consumer.onMessage(topic, Buffer.from(JSON.stringify(message)), null),
+    ).resolves.toBeUndefined();
+
+    expect(published).toHaveLength(1);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
+    });
+    expect(inbox).toMatchObject({ status: 'FAILED', sequence: null });
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program.creditLimitMinor).toBe(100000n);
+  });
+
+  it('applies a limit update whose payload carries U+0000', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const message = limitUpdate({
+      programId,
+      sequence: '1',
+      creditLimitMinor: '150000',
+      status: 'ACTIVE',
+    });
+    (message.payload as Record<string, unknown>).note = 'a\u0000b';
+
+    await consumer.onMessage(topic, Buffer.from(JSON.stringify(message)), null);
+
+    expect(published).toHaveLength(0);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
+    });
+    expect(inbox.status).toBe('APPLIED');
+    expect(inbox.payload).toMatchObject({ note: 'ab' });
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program.creditLimitMinor).toBe(150000n);
+  });
+
+  it('records an invalid payload that carries U+0000 as failed once', async () => {
+    const programId = await createProgram(http, token, '100000');
+    const message = limitUpdate({
+      programId,
+      sequence: '1',
+      creditLimitMinor: 'x\u0000',
+      status: 'ACTIVE',
+    });
+
+    await expect(
+      consumer.onMessage(topic, Buffer.from(JSON.stringify(message)), null),
+    ).resolves.toBeUndefined();
+
+    expect(published).toHaveLength(1);
+    const inbox = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
+    });
+    expect(inbox.status).toBe('FAILED');
+    expect(inbox.payload).toMatchObject({ creditLimitMinor: 'x' });
   });
 });
 

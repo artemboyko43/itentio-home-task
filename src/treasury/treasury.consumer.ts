@@ -12,11 +12,26 @@ import { loadEnv, type Env } from '../config/env';
 import { MetricsService } from '../metrics/metrics.service';
 import { DLQ_PUBLISHER, type DlqPublisher } from './dlq-publisher';
 import { readEventId } from './limit-update';
+import { storableJson } from './storable-json';
 import { TreasuryHandler } from './treasury-handler';
 import { TreasuryMessageError } from './treasury-message.error';
 import type { KafkaReadiness } from './kafka-readiness';
 
 const RETRY_DELAYS_MS = [50, 200, 500];
+const MAX_SEQUENCE = (1n << 63n) - 1n;
+// Connection loss, timeouts, a busy pool, and serialization failures. These
+// say nothing about the message, so it stays on the topic.
+const RETRYABLE_CODES = new Set([
+  '40P01',
+  '40001',
+  'P1001',
+  'P1002',
+  'P1008',
+  'P1017',
+  'P2024',
+  'P2028',
+  'P2034',
+]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Injectable()
@@ -302,15 +317,7 @@ export function isRetryableTreasuryError(error: unknown): boolean {
     return false;
   }
   const code = errorCode(error);
-  if (
-    code === '40P01' ||
-    code === '40001' ||
-    code === 'P2034' ||
-    code === 'P1001' ||
-    code === 'P1002' ||
-    code === 'P1017' ||
-    code === 'P2024'
-  ) {
+  if (code !== undefined && RETRYABLE_CODES.has(code)) {
     return true;
   }
   return (
@@ -322,10 +329,17 @@ export function isRetryableTreasuryError(error: unknown): boolean {
 }
 
 function errorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== 'object' || !('code' in error)) {
+  if (!error || typeof error !== 'object') {
     return undefined;
   }
-  return typeof error.code === 'string' ? error.code : undefined;
+  if ('code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  // PrismaClientInitializationError carries its code as errorCode.
+  if ('errorCode' in error && typeof error.errorCode === 'string') {
+    return error.errorCode;
+  }
+  return undefined;
 }
 
 function messageOf(error: unknown): string {
@@ -348,7 +362,8 @@ function readSequence(value: unknown): bigint | undefined {
   if (typeof sequence !== 'string' || !/^[0-9]+$/.test(sequence)) {
     return undefined;
   }
-  return BigInt(sequence);
+  const parsed = BigInt(sequence);
+  return parsed <= MAX_SEQUENCE ? parsed : undefined;
 }
 
 function countReservations(value: unknown): number | undefined {
@@ -373,17 +388,10 @@ function snapshotCount(
 }
 
 function jsonPayload(value: unknown): Prisma.InputJsonValue {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+  if (!value || typeof value !== 'object' || !('payload' in value)) {
     return {};
   }
-  if (
-    !('payload' in value) ||
-    !value.payload ||
-    typeof value.payload !== 'object'
-  ) {
-    return {};
-  }
-  return value.payload;
+  return storableJson(value.payload);
 }
 
 function sleep(ms: number): Promise<void> {

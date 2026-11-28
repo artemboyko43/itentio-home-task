@@ -26,41 +26,34 @@ export class KafkaDlqPublisher
   private readonly logger = new Logger(KafkaDlqPublisher.name);
   private readonly env: Env = loadEnv();
   private producer: Producer | undefined;
+  private connecting: Promise<Producer> | undefined;
 
   async onModuleInit(): Promise<void> {
-    if (
-      !this.env.KAFKA_ENABLED ||
-      !this.env.KAFKA_BROKERS ||
-      !this.env.KAFKA_CLIENT_ID
-    ) {
+    if (!this.configured()) {
       return;
     }
-    const kafka = new Kafka({
-      clientId: this.env.KAFKA_CLIENT_ID,
-      brokers: this.env.KAFKA_BROKERS.split(','),
-      retry: { retries: 3 },
-    });
-    this.producer = kafka.producer();
     try {
-      await this.producer.connect();
+      await this.connect();
     } catch (error) {
-      this.producer = undefined;
-      const message =
-        error instanceof Error ? error.message : 'kafka unreachable';
-      this.logger.error(message);
+      // Kafka may be down at startup. The next publish connects again.
+      this.logger.error(messageOf(error, 'kafka unreachable'));
     }
   }
 
   async onModuleDestroy(): Promise<void> {
-    await this.producer?.disconnect();
+    const producer = this.producer;
+    this.producer = undefined;
+    await producer?.disconnect();
   }
 
   async publish(message: DlqMessage): Promise<void> {
-    if (!this.producer || !this.env.KAFKA_DLQ_TOPIC) {
-      throw new Error('DLQ publisher is not connected');
+    const topic = this.env.KAFKA_DLQ_TOPIC;
+    if (!this.configured() || !topic) {
+      throw new Error('DLQ publisher is not configured');
     }
-    await this.producer.send({
-      topic: this.env.KAFKA_DLQ_TOPIC,
+    const producer = await this.connect();
+    await producer.send({
+      topic,
       messages: [
         {
           key: message.key ?? undefined,
@@ -70,4 +63,47 @@ export class KafkaDlqPublisher
       ],
     });
   }
+
+  protected createProducer(): Producer {
+    const kafka = new Kafka({
+      clientId: this.env.KAFKA_CLIENT_ID,
+      brokers: (this.env.KAFKA_BROKERS ?? '').split(','),
+      retry: { retries: 3 },
+    });
+    return kafka.producer();
+  }
+
+  private connect(): Promise<Producer> {
+    if (this.producer) {
+      return Promise.resolve(this.producer);
+    }
+    this.connecting ??= this.open().finally(() => {
+      this.connecting = undefined;
+    });
+    return this.connecting;
+  }
+
+  private async open(): Promise<Producer> {
+    const producer = this.createProducer();
+    try {
+      await producer.connect();
+    } catch (error) {
+      await producer.disconnect().catch(() => undefined);
+      throw error;
+    }
+    this.producer = producer;
+    return producer;
+  }
+
+  private configured(): boolean {
+    return (
+      this.env.KAFKA_ENABLED &&
+      Boolean(this.env.KAFKA_BROKERS) &&
+      Boolean(this.env.KAFKA_CLIENT_ID)
+    );
+  }
+}
+
+function messageOf(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
 }

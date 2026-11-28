@@ -129,7 +129,7 @@ export function invoiceReserved(
     HttpStatus.CONFLICT,
     'INVOICE_ALREADY_RESERVED',
     'Invoice already reserved',
-    `Invoice ${externalInvoiceId} is already reserved on program ${programId}.`,
+    `Invoice ${externalInvoiceId} was already reserved on program ${programId}. A released invoice cannot be reserved again.`,
   );
 }
 

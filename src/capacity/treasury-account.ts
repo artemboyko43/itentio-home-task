@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma } from '@prisma/client';
-import { formatMinor, RATE_SCALE } from '../common/money/money';
+import { Prisma, type Reservation } from '@prisma/client';
+import { currencyExponent } from '../common/money/currency';
+import { formatMinor, impliedRate } from '../common/money/money';
 import {
   reconcile,
   resolveLimit,
+  type ReservationOp,
   type SourceWrite,
 } from '../treasury/reconcile';
 import { TreasuryMessageError } from '../treasury/treasury-message.error';
@@ -190,12 +192,6 @@ async function writeSnapshot(
         ],
       },
     });
-    const byId = new Map(
-      stored.map((row) => [
-        row.id,
-        { id: row.id, programAmountMinor: row.programAmountMinor },
-      ]),
-    );
     const operations = reconcile(
       stored.map((row) => ({
         id: row.id,
@@ -208,7 +204,7 @@ async function writeSnapshot(
       input.reservations,
       input.asOf,
     );
-    let running = stored
+    const reservedBefore = stored
       .filter((row) => row.status === 'ACTIVE')
       .reduce((total, row) => total + row.programAmountMinor, 0n);
 
@@ -234,56 +230,50 @@ async function writeSnapshot(
         ? decision.sequence
         : asMinor(locked.limitSequence);
 
-    for (const operation of operations) {
-      running = await applyReservationOp(tx, {
-        operation,
-        byId,
-        running,
-        programId: locked.id,
-        programCurrency: locked.currency,
-        asOf: input.asOf,
-        eventId: input.eventId,
-        limitAfterMinor: nextLimit,
-      });
-    }
+    const plan = planSnapshot({
+      operations,
+      stored: new Map(stored.map((row) => [row.id, row])),
+      reservedBefore,
+      programId: locked.id,
+      programCurrency: locked.currency,
+      asOf: input.asOf,
+      eventId: input.eventId,
+      limitAfterMinor: nextLimit,
+    });
 
+    // The limit row comes first, so every reservation row after it already
+    // carries the limit that row set.
     const limitChanged =
       nextLimit !== currentLimit || nextStatus !== locked.status;
+    const ledger: Prisma.CapacityLedgerEntryCreateManyInput[] = [];
     if (limitChanged) {
-      await tx.capacityLedgerEntry.create({
-        data: {
-          id: randomUUID(),
-          programId: locked.id,
-          type: 'LIMIT_SET',
-          reservedDeltaMinor: 0n,
-          reservedAfterMinor: running,
-          limitAfterMinor: nextLimit,
-          actorSubject: 'treasury',
-          correlationId: input.eventId,
-          metadata: {
-            previousCreditLimitMinor: formatMinor(currentLimit),
-            creditLimitMinor: formatMinor(nextLimit),
-            previousStatus: locked.status,
-            status: nextStatus,
-          },
+      ledger.push({
+        id: randomUUID(),
+        programId: locked.id,
+        type: 'LIMIT_SET',
+        reservedDeltaMinor: 0n,
+        reservedAfterMinor: reservedBefore,
+        limitAfterMinor: nextLimit,
+        actorSubject: 'treasury',
+        correlationId: input.eventId,
+        metadata: {
+          previousCreditLimitMinor: formatMinor(currentLimit),
+          creditLimitMinor: formatMinor(nextLimit),
+          previousStatus: locked.status,
+          status: nextStatus,
         },
       });
     }
+    ledger.push(...plan.ledger);
 
-    const active = await tx.reservation.findMany({
+    await writePlan(tx, plan, ledger, input);
+
+    const active = await tx.reservation.aggregate({
       where: { programId: locked.id, status: 'ACTIVE' },
-      select: { programAmountMinor: true },
+      _sum: { programAmountMinor: true },
     });
-    const sum = active.reduce(
-      (total, row) => total + row.programAmountMinor,
-      0n,
-    );
-    if (sum !== running) {
-      throw new TreasuryMessageError(
-        'INTERNAL',
-        'Snapshot overlay did not match the reserved total.',
-        input.eventId,
-      );
+    if ((active._sum.programAmountMinor ?? 0n) !== plan.reservedAfter) {
+      throw overlayMismatch(input.eventId);
     }
 
     const updated = await tx.program.updateMany({
@@ -292,7 +282,7 @@ async function writeSnapshot(
         creditLimitMinor: nextLimit,
         status: nextStatus,
         limitSequence: nextLimitSequence,
-        reservedMinor: running,
+        reservedMinor: plan.reservedAfter,
         snapshotSequence: input.sequence,
         snapshotAsOf: input.asOf,
         version: { increment: 1 },
@@ -310,29 +300,82 @@ async function writeSnapshot(
   }, capacityTransaction);
 }
 
-async function applyReservationOp(
-  tx: Prisma.TransactionClient,
-  input: {
-    operation: ReturnType<typeof reconcile>[number];
-    byId: Map<string, { id: string; programAmountMinor: bigint }>;
-    running: bigint;
-    programId: string;
-    programCurrency: string;
-    asOf: Date;
-    eventId: string;
-    limitAfterMinor: bigint;
-  },
-): Promise<bigint> {
-  const operation = input.operation;
-  if (operation.kind === 'insert') {
-    const source = treasurySource(
-      input.programCurrency,
-      operation.row.programAmountMinor,
-      operation.row.source,
-    );
-    const created = await tx.reservation.create({
-      data: {
-        id: randomUUID(),
+// Rows per statement. 1000 rows stays far below the Postgres limit of 65535
+// bind parameters, and a 5000-row snapshot becomes a handful of statements.
+const BATCH_SIZE = 1000;
+
+type ReservationUpdate = {
+  id: string;
+  programAmountMinor: bigint;
+  sourceAmountMinor: bigint;
+  sourceCurrency: string;
+  fxNumerator: bigint;
+  fxDenominator: bigint;
+  fxAsOf: Date;
+  reopen: boolean;
+};
+
+type SnapshotPlan = {
+  inserts: Prisma.ReservationCreateManyInput[];
+  releases: string[];
+  updates: ReservationUpdate[];
+  ledger: Prisma.CapacityLedgerEntryCreateManyInput[];
+  reservedAfter: bigint;
+};
+
+function planSnapshot(input: {
+  operations: ReservationOp[];
+  stored: Map<string, Reservation>;
+  reservedBefore: bigint;
+  programId: string;
+  programCurrency: string;
+  asOf: Date;
+  eventId: string;
+  limitAfterMinor: bigint;
+}): SnapshotPlan {
+  const plan: SnapshotPlan = {
+    inserts: [],
+    releases: [],
+    updates: [],
+    ledger: [],
+    reservedAfter: input.reservedBefore,
+  };
+  const ledgerRow = (
+    reservationId: string,
+    type: 'RESERVE' | 'RELEASE' | 'ADJUST',
+    delta: bigint,
+    metadata: Prisma.InputJsonValue = {},
+  ): void => {
+    plan.reservedAfter += delta;
+    plan.ledger.push({
+      id: randomUUID(),
+      programId: input.programId,
+      reservationId,
+      type,
+      reservedDeltaMinor: delta,
+      reservedAfterMinor: plan.reservedAfter,
+      limitAfterMinor: input.limitAfterMinor,
+      actorSubject: 'treasury',
+      correlationId: input.eventId,
+      metadata,
+    });
+  };
+
+  for (const operation of input.operations) {
+    if (operation.kind === 'insert') {
+      const source = operation.row.source ?? {
+        sourceAmountMinor: operation.row.programAmountMinor,
+        sourceCurrency: input.programCurrency,
+      };
+      const fx = treasuryRate(
+        source,
+        operation.row.programAmountMinor,
+        input.programCurrency,
+        input.eventId,
+      );
+      const id = randomUUID();
+      plan.inserts.push({
+        id,
         programId: input.programId,
         externalInvoiceId: operation.row.externalInvoiceId,
         status: 'ACTIVE',
@@ -340,181 +383,203 @@ async function applyReservationOp(
         sourceAmountMinor: source.sourceAmountMinor,
         sourceCurrency: source.sourceCurrency,
         programAmountMinor: operation.row.programAmountMinor,
-        ...identityFx(input.asOf),
+        fxNumerator: fx.numerator,
+        fxDenominator: fx.denominator,
+        fxAsOf: input.asOf,
         reservedAt: input.asOf,
-      },
-    });
-    const running = input.running + operation.row.programAmountMinor;
-    await writeSnapshotLedger(tx, {
-      programId: input.programId,
-      reservationId: created.id,
-      type: 'RESERVE',
-      delta: operation.row.programAmountMinor,
-      running,
-      limitAfterMinor: input.limitAfterMinor,
-      eventId: input.eventId,
-      metadata: {},
-    });
-    return running;
-  }
+      });
+      ledgerRow(id, 'RESERVE', operation.row.programAmountMinor);
+      continue;
+    }
 
-  const current = input.byId.get(operation.id);
-  if (!current) {
-    throw new TreasuryMessageError(
-      'INTERNAL',
-      'Snapshot overlay did not match the reserved total.',
-      input.eventId,
+    const current = input.stored.get(operation.id);
+    if (!current) {
+      throw overlayMismatch(input.eventId);
+    }
+    if (operation.kind === 'release') {
+      plan.releases.push(current.id);
+      ledgerRow(current.id, 'RELEASE', -current.programAmountMinor);
+      continue;
+    }
+
+    const update = treasuryUpdate(
+      current,
+      operation.programAmountMinor,
+      operation.source,
+      operation.kind === 'reopen',
+      input,
     );
+    plan.updates.push(update);
+    if (operation.kind === 'adjust') {
+      ledgerRow(
+        current.id,
+        'ADJUST',
+        operation.programAmountMinor - current.programAmountMinor,
+        {
+          previousProgramAmountMinor: formatMinor(current.programAmountMinor),
+          programAmountMinor: formatMinor(operation.programAmountMinor),
+        },
+      );
+    } else {
+      ledgerRow(current.id, 'RESERVE', operation.programAmountMinor);
+    }
   }
-  if (operation.kind === 'release') {
-    await tx.reservation.update({
-      where: { id: current.id },
-      data: { status: 'RELEASED', releasedAt: input.asOf },
-    });
-    const running = input.running - current.programAmountMinor;
-    await writeSnapshotLedger(tx, {
-      programId: input.programId,
-      reservationId: current.id,
-      type: 'RELEASE',
-      delta: -current.programAmountMinor,
-      running,
-      limitAfterMinor: input.limitAfterMinor,
-      eventId: input.eventId,
-      metadata: {},
-    });
-    return running;
-  }
-  if (operation.kind === 'adjust') {
-    await tx.reservation.update({
-      where: { id: current.id },
-      data: {
-        programAmountMinor: operation.programAmountMinor,
-        ...sourceReplacement(operation.source, input.asOf),
-      },
-    });
-    const delta = operation.programAmountMinor - current.programAmountMinor;
-    const running = input.running + delta;
-    await writeSnapshotLedger(tx, {
-      programId: input.programId,
-      reservationId: current.id,
-      type: 'ADJUST',
-      delta,
-      running,
-      limitAfterMinor: input.limitAfterMinor,
-      eventId: input.eventId,
-      metadata: {
-        previousProgramAmountMinor: formatMinor(current.programAmountMinor),
-        programAmountMinor: formatMinor(operation.programAmountMinor),
-      },
-    });
-    return running;
-  }
-
-  const source = treasurySource(
-    input.programCurrency,
-    operation.programAmountMinor,
-    operation.source,
-  );
-  await tx.reservation.update({
-    where: { id: current.id },
-    data: {
-      status: 'ACTIVE',
-      programAmountMinor: operation.programAmountMinor,
-      reservedAt: input.asOf,
-      releasedAt: null,
-      ...(operation.source
-        ? {
-            sourceAmountMinor: source.sourceAmountMinor,
-            sourceCurrency: source.sourceCurrency,
-            ...identityFx(input.asOf),
-          }
-        : {}),
-    },
-  });
-  const running = input.running + operation.programAmountMinor;
-  await writeSnapshotLedger(tx, {
-    programId: input.programId,
-    reservationId: current.id,
-    type: 'RESERVE',
-    delta: operation.programAmountMinor,
-    running,
-    limitAfterMinor: input.limitAfterMinor,
-    eventId: input.eventId,
-    metadata: {},
-  });
-  return running;
+  return plan;
 }
 
-async function writeSnapshotLedger(
-  tx: Prisma.TransactionClient,
-  input: {
-    programId: string;
-    reservationId: string;
-    type: 'RESERVE' | 'RELEASE' | 'ADJUST';
-    delta: bigint;
-    running: bigint;
-    limitAfterMinor: bigint;
-    eventId: string;
-    metadata: Prisma.InputJsonValue;
-  },
-): Promise<void> {
-  await tx.capacityLedgerEntry.create({
-    data: {
-      id: randomUUID(),
-      programId: input.programId,
-      reservationId: input.reservationId,
-      type: input.type,
-      reservedDeltaMinor: input.delta,
-      reservedAfterMinor: input.running,
-      limitAfterMinor: input.limitAfterMinor,
-      actorSubject: 'treasury',
-      correlationId: input.eventId,
-      metadata: input.metadata,
-    },
-  });
-}
-
-function identityFx(asOf: Date): {
-  fxNumerator: bigint;
-  fxDenominator: bigint;
-  fxAsOf: Date;
-} {
-  return {
-    fxNumerator: RATE_SCALE,
-    fxDenominator: RATE_SCALE,
-    fxAsOf: asOf,
-  };
-}
-
-function treasurySource(
-  programCurrency: string,
+// Treasury sets the program amount. When it changes, or treasury names the
+// source, the stored rate becomes the ratio of the two amounts, dated asOf,
+// so source times rate gives the program amount again. A reopen at the same
+// amount keeps the rate that was quoted.
+function treasuryUpdate(
+  current: Reservation,
   programAmountMinor: bigint,
   source: SourceWrite | undefined,
-): { sourceAmountMinor: bigint; sourceCurrency: string } {
+  reopen: boolean,
+  input: { programCurrency: string; asOf: Date; eventId: string },
+): ReservationUpdate {
+  const keepRate =
+    source === undefined && programAmountMinor === current.programAmountMinor;
+  const nextSource = source ?? {
+    sourceAmountMinor: current.sourceAmountMinor,
+    sourceCurrency: current.sourceCurrency,
+  };
+  const fx = keepRate
+    ? {
+        numerator: current.fxNumerator,
+        denominator: current.fxDenominator,
+        asOf: current.fxAsOf,
+      }
+    : {
+        ...treasuryRate(
+          nextSource,
+          programAmountMinor,
+          input.programCurrency,
+          input.eventId,
+        ),
+        asOf: input.asOf,
+      };
   return {
-    sourceAmountMinor: source?.sourceAmountMinor ?? programAmountMinor,
-    sourceCurrency: source?.sourceCurrency ?? programCurrency,
+    id: current.id,
+    programAmountMinor,
+    sourceAmountMinor: nextSource.sourceAmountMinor,
+    sourceCurrency: nextSource.sourceCurrency,
+    fxNumerator: fx.numerator,
+    fxDenominator: fx.denominator,
+    fxAsOf: fx.asOf,
+    reopen,
   };
 }
 
-function sourceReplacement(
-  source: SourceWrite | undefined,
-  asOf: Date,
-): {
-  sourceAmountMinor?: bigint;
-  sourceCurrency?: string;
-  fxNumerator?: bigint;
-  fxDenominator?: bigint;
-  fxAsOf?: Date;
-} {
-  if (!source) {
-    return {};
+function treasuryRate(
+  source: SourceWrite,
+  programAmountMinor: bigint,
+  programCurrency: string,
+  eventId: string,
+): { numerator: bigint; denominator: bigint } {
+  try {
+    return impliedRate(
+      source.sourceAmountMinor,
+      currencyExponent(source.sourceCurrency),
+      programAmountMinor,
+      currencyExponent(programCurrency),
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'Rate is invalid';
+    throw new TreasuryMessageError('VALIDATION_ERROR', detail, eventId);
   }
-  return {
-    sourceAmountMinor: source.sourceAmountMinor,
-    sourceCurrency: source.sourceCurrency,
-    ...identityFx(asOf),
-  };
+}
+
+async function writePlan(
+  tx: Prisma.TransactionClient,
+  plan: SnapshotPlan,
+  ledger: Prisma.CapacityLedgerEntryCreateManyInput[],
+  input: ApplySnapshot,
+): Promise<void> {
+  for (const rows of batches(plan.inserts)) {
+    await tx.reservation.createMany({ data: rows });
+  }
+  for (const ids of batches(plan.releases)) {
+    const released = await tx.reservation.updateMany({
+      where: { id: { in: ids }, status: 'ACTIVE' },
+      data: { status: 'RELEASED', releasedAt: input.asOf },
+    });
+    if (released.count !== ids.length) {
+      throw overlayMismatch(input.eventId);
+    }
+  }
+  for (const rows of batches(plan.updates)) {
+    const changed = await updateReservations(tx, rows, input.asOf);
+    if (changed !== rows.length) {
+      throw overlayMismatch(input.eventId);
+    }
+  }
+  // One INSERT per batch, in plan order, so seq follows the order the rows
+  // were planned in.
+  for (const rows of batches(ledger)) {
+    await tx.capacityLedgerEntry.createMany({ data: rows });
+  }
+}
+
+function updateReservations(
+  tx: Prisma.TransactionClient,
+  rows: ReservationUpdate[],
+  asOf: Date,
+): Promise<number> {
+  const values = Prisma.join(
+    rows.map(
+      (row) => Prisma.sql`(
+        CAST(${row.id} AS uuid),
+        CAST(${row.programAmountMinor.toString()} AS bigint),
+        CAST(${row.sourceAmountMinor.toString()} AS bigint),
+        CAST(${row.sourceCurrency} AS varchar(3)),
+        CAST(${row.fxNumerator.toString()} AS bigint),
+        CAST(${row.fxDenominator.toString()} AS bigint),
+        CAST(${row.fxAsOf.toISOString()} AS timestamptz),
+        CAST(${row.reopen} AS boolean)
+      )`,
+    ),
+  );
+  return tx.$executeRaw`
+    UPDATE reservations AS r
+    SET program_amount_minor = v.program_amount_minor,
+        source_amount_minor = v.source_amount_minor,
+        source_currency = v.source_currency,
+        fx_numerator = v.fx_numerator,
+        fx_denominator = v.fx_denominator,
+        fx_as_of = v.fx_as_of,
+        status = CASE WHEN v.reopen THEN 'ACTIVE'::"ReservationStatus" ELSE r.status END,
+        reserved_at = CASE WHEN v.reopen THEN CAST(${asOf.toISOString()} AS timestamptz) ELSE r.reserved_at END,
+        released_at = CASE WHEN v.reopen THEN NULL ELSE r.released_at END,
+        updated_at = now()
+    FROM (VALUES ${values}) AS v(
+      id,
+      program_amount_minor,
+      source_amount_minor,
+      source_currency,
+      fx_numerator,
+      fx_denominator,
+      fx_as_of,
+      reopen
+    )
+    WHERE r.id = v.id
+  `;
+}
+
+function batches<T>(rows: readonly T[]): T[][] {
+  const result: T[][] = [];
+  for (let start = 0; start < rows.length; start += BATCH_SIZE) {
+    result.push(rows.slice(start, start + BATCH_SIZE));
+  }
+  return result;
+}
+
+function overlayMismatch(eventId: string): TreasuryMessageError {
+  return new TreasuryMessageError(
+    'INTERNAL',
+    'Snapshot overlay did not match the reserved total.',
+    eventId,
+  );
 }
 
 function watermarkMovedBackwards(stored: Date | null, incoming: Date): boolean {

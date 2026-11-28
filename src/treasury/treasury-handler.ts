@@ -8,6 +8,7 @@ import { loadEnv } from '../config/env';
 import { PrismaService } from '../prisma/prisma.service';
 import { parseEnvelope, parseLimitPayload } from './limit-update';
 import { parseSnapshot } from './snapshot';
+import { storableJson, storableText } from './storable-json';
 
 export const RECONCILIATION_TOPIC = 'treasury.capacity.reconciliations';
 
@@ -38,7 +39,7 @@ export class TreasuryHandler {
     if (existing && existing.status !== 'FAILED') {
       return 'duplicate';
     }
-    const stored = limitPayload(envelope.payload);
+    const stored = storableJson(envelope.payload);
     if (topic === this.reconciliationTopic) {
       const snapshot = parseSnapshot(envelope.payload, envelope.eventId);
       return this.accounts.applySnapshot({
@@ -81,8 +82,8 @@ export class TreasuryHandler {
           sequence: input.sequence,
           programId: input.programId,
           status: 'FAILED',
-          error: input.error.slice(0, 500),
-          payload: input.payload,
+          error: storableText(input.error).slice(0, 500),
+          payload: storableJson(input.payload),
           processedAt: new Date(),
         },
       });
@@ -96,11 +97,4 @@ export class TreasuryHandler {
       throw error;
     }
   }
-}
-
-function limitPayload(payload: unknown): Prisma.InputJsonValue {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return {};
-  }
-  return payload;
 }

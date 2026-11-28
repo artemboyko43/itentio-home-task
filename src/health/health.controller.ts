@@ -22,7 +22,8 @@ export class HealthController {
     return { status: 'ok' };
   }
 
-  @Public()
+  // Readiness says whether the database and Kafka are up, so it needs a token.
+  // Liveness says only that the process answers, so a probe can reach it.
   @Get('ready')
   async ready(
     @Res({ passthrough: true }) response: Response,

@@ -397,7 +397,367 @@ describe('treasury snapshots (e2e)', () => {
     expect(program.snapshotSequence).toBe(1n);
     expect(program.snapshotAsOf?.getTime()).toBe(T2.getTime());
   });
+
+  it('adjusts a stored amount and keeps the rate in step with it', async () => {
+    const programId = await createProgram(http, token, '100');
+    await reserve(http, token, programId, 'A', '30', 'adjust-reserve').expect(
+      201,
+    );
+    const eventId = randomUUID();
+
+    await handler.handle(
+      snapshot({
+        eventId,
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '100',
+        limitSequence: '0',
+        reservations: [{ externalInvoiceId: 'A', programAmountMinor: '40' }],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    const row = await prisma.reservation.findFirstOrThrow({
+      where: { programId, externalInvoiceId: 'A' },
+    });
+    expect(row).toMatchObject({
+      status: 'ACTIVE',
+      origin: 'API',
+      programAmountMinor: 40n,
+      sourceAmountMinor: 30n,
+      sourceCurrency: 'USD',
+      fxNumerator: 1_333_333_333_333n,
+      fxDenominator: RATE_SCALE,
+    });
+    expect(row.fxAsOf.getTime()).toBe(T2.getTime());
+    expect(await reservedTotal(prisma, programId)).toBe(40n);
+    const ledger = await prisma.capacityLedgerEntry.findMany({
+      where: { programId, correlationId: eventId },
+    });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({
+      type: 'ADJUST',
+      reservedDeltaMinor: 10n,
+      reservedAfterMinor: 40n,
+      metadata: { previousProgramAmountMinor: '30', programAmountMinor: '40' },
+    });
+  });
+
+  it('stores the rate a foreign-currency treasury invoice implies', async () => {
+    const programId = await createProgram(http, token, '100000');
+    await handler.handle(
+      snapshot({
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '100000',
+        limitSequence: '0',
+        reservations: [
+          {
+            externalInvoiceId: 'INV-EUR',
+            programAmountMinor: '27138',
+            sourceAmountMinor: '25000',
+            sourceCurrency: 'EUR',
+          },
+        ],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    const row = await prisma.reservation.findFirstOrThrow({
+      where: { programId, externalInvoiceId: 'INV-EUR' },
+    });
+    const view = await request(http)
+      .get(`/v1/reservations/${row.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(view.body).toMatchObject({
+      origin: 'TREASURY',
+      sourceAmountMinor: '25000',
+      sourceCurrency: 'EUR',
+      programAmountMinor: '27138',
+      programCurrency: 'USD',
+      fxRate: '1.085520000000',
+      fxAsOf: T2.toISOString(),
+    });
+  });
+
+  it('creates an unknown program from a snapshot', async () => {
+    const programId = randomUUID();
+    await handler.handle(
+      snapshot({
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '500',
+        limitSequence: '1',
+        reservations: [{ externalInvoiceId: 'X', programAmountMinor: '100' }],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    const program = await prisma.program.findUniqueOrThrow({
+      where: { id: programId },
+    });
+    expect(program).toMatchObject({
+      name: `Treasury ${programId}`,
+      currency: 'USD',
+      creditLimitMinor: 500n,
+      reservedMinor: 100n,
+      limitSequence: 1n,
+      snapshotSequence: 1n,
+    });
+  });
+
+  it('dead-letters a snapshot in another currency and leaves the program', async () => {
+    const programId = await createProgram(http, token, '100');
+    await reserve(http, token, programId, 'A', '30', 'mismatch-reserve').expect(
+      201,
+    );
+    const message = snapshot({
+      programId,
+      sequence: '1',
+      asOf: T2,
+      creditLimitMinor: '500',
+      limitSequence: '1',
+      currency: 'EUR',
+      reservations: [],
+    });
+
+    await consumer.onMessage(
+      RECONCILIATION_TOPIC,
+      Buffer.from(JSON.stringify(message)),
+      programId,
+    );
+
+    expect(published).toHaveLength(1);
+    expect(published[0]?.headers['x-error-code']).toBe('CURRENCY_MISMATCH');
+    const failed = await prisma.inboxMessage.findUniqueOrThrow({
+      where: { eventId: String(message.eventId) },
+    });
+    expect(failed.status).toBe('FAILED');
+    expect(await reservedTotal(prisma, programId)).toBe(30n);
+    expect(await limitOf(prisma, programId)).toEqual({
+      creditLimitMinor: 100n,
+      limitSequence: 0n,
+    });
+  });
+
+  it('writes the limit row before the reservation rows it governs', async () => {
+    const programId = await createProgram(http, token, '100');
+    await reserve(http, token, programId, 'A', '30', 'order-reserve').expect(
+      201,
+    );
+    const eventId = randomUUID();
+
+    await handler.handle(
+      snapshot({
+        eventId,
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '80',
+        limitSequence: '1',
+        reservations: [{ externalInvoiceId: 'B', programAmountMinor: '20' }],
+      }),
+      RECONCILIATION_TOPIC,
+    );
+
+    const rows = await prisma.capacityLedgerEntry.findMany({
+      where: { programId, correlationId: eventId },
+      orderBy: { seq: 'asc' },
+    });
+    expect(
+      rows.map((row) => ({
+        type: row.type,
+        delta: row.reservedDeltaMinor,
+        reservedAfter: row.reservedAfterMinor,
+        limitAfter: row.limitAfterMinor,
+      })),
+    ).toEqual([
+      { type: 'LIMIT_SET', delta: 0n, reservedAfter: 30n, limitAfter: 80n },
+      { type: 'RELEASE', delta: -30n, reservedAfter: 0n, limitAfter: 80n },
+      { type: 'RESERVE', delta: 20n, reservedAfter: 20n, limitAfter: 80n },
+    ]);
+    expect(await reservedTotal(prisma, programId)).toBe(20n);
+  });
+
+  it('applies a 5000-row snapshot well inside the transaction timeout', async () => {
+    const programId = await createProgram(http, token, '100000000');
+    const reservations = Array.from({ length: 5000 }, (_, index) => ({
+      externalInvoiceId: `INV-${String(index).padStart(5, '0')}`,
+      programAmountMinor: '10',
+    }));
+
+    const started = Date.now();
+    await handler.handle(
+      snapshot({
+        programId,
+        sequence: '1',
+        asOf: T2,
+        creditLimitMinor: '100000000',
+        limitSequence: '0',
+        reservations,
+      }),
+      RECONCILIATION_TOPIC,
+    );
+    await handler.handle(
+      snapshot({
+        programId,
+        sequence: '2',
+        asOf: T3,
+        creditLimitMinor: '100000000',
+        limitSequence: '0',
+        reservations: reservations.slice(0, 1000),
+      }),
+      RECONCILIATION_TOPIC,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(await reservedTotal(prisma, programId)).toBe(10000n);
+    expect(
+      await prisma.reservation.count({
+        where: { programId, status: 'ACTIVE' },
+      }),
+    ).toBe(1000);
+    expect(
+      await prisma.capacityLedgerEntry.count({
+        where: { programId, actorSubject: 'treasury' },
+      }),
+    ).toBe(9000);
+    const last = await prisma.capacityLedgerEntry.findFirstOrThrow({
+      where: { programId },
+      orderBy: { seq: 'desc' },
+    });
+    expect(last.reservedAfterMinor).toBe(10000n);
+    // Row-by-row writes took about 17 s here, batched writes well under 1 s.
+    expect(elapsed).toBeLessThan(5_000);
+  }, 60_000);
+
+  it('keeps the balance and the ledger consistent when reserves race a snapshot', async () => {
+    const programId = await createProgram(http, token, '1000');
+    now = T1;
+    await reserve(http, token, programId, 'A', '10', 'race-reserve-a').expect(
+      201,
+    );
+    now = T3;
+
+    const results = await Promise.all([
+      handler.handle(
+        snapshot({
+          programId,
+          sequence: '1',
+          asOf: T2,
+          creditLimitMinor: '1000',
+          limitSequence: '1',
+          reservations: [
+            { externalInvoiceId: 'A', programAmountMinor: '15' },
+            { externalInvoiceId: 'B', programAmountMinor: '20' },
+          ],
+        }),
+        RECONCILIATION_TOPIC,
+      ),
+      ...Array.from({ length: 20 }, (_, index) =>
+        reserve(
+          http,
+          token,
+          programId,
+          `R-${String(index).padStart(2, '0')}`,
+          '5',
+          `race-reserve-${index}`,
+        ).then((response) => response.status),
+      ),
+    ]);
+
+    expect(results[0]).toBe('applied');
+    expect(results.slice(1)).toEqual(Array.from({ length: 20 }, () => 201));
+    expect(await reservedTotal(prisma, programId)).toBe(135n);
+    expect(
+      await prisma.reservation.count({
+        where: { programId, status: 'ACTIVE' },
+      }),
+    ).toBe(22);
+    await expectLedgerChain(prisma, programId);
+  });
+
+  it('applies a snapshot dated after the service clock, as docs/11 describes', async () => {
+    const programId = await createProgram(http, token, '100');
+    now = T1;
+    await reserve(http, token, programId, 'A', '30', 'future-a').expect(201);
+
+    expect(
+      await handler.handle(
+        snapshot({
+          programId,
+          sequence: '1',
+          asOf: T5,
+          creditLimitMinor: '100',
+          limitSequence: '0',
+          reservations: [],
+        }),
+        RECONCILIATION_TOPIC,
+      ),
+    ).toBe('applied');
+    const released = await prisma.reservation.findFirstOrThrow({
+      where: { programId, externalInvoiceId: 'A' },
+    });
+    expect(released.status).toBe('RELEASED');
+    expect(released.releasedAt?.getTime()).toBe(T5.getTime());
+
+    now = T2;
+    await reserve(http, token, programId, 'B', '20', 'future-b').expect(201);
+    expect(
+      await handler.handle(
+        snapshot({
+          programId,
+          sequence: '2',
+          asOf: T4,
+          creditLimitMinor: '100',
+          limitSequence: '0',
+          reservations: [],
+        }),
+        RECONCILIATION_TOPIC,
+      ),
+    ).toBe('stale');
+    expect(await reservationStatus(prisma, programId, 'B')).toBe('ACTIVE');
+    expect(await reservedTotal(prisma, programId)).toBe(20n);
+    await expectLedgerChain(prisma, programId);
+  });
 });
+
+// Every ledger row must continue the running total of the row before it,
+// and the last one must match both the program and its active reservations.
+async function expectLedgerChain(
+  prisma: PrismaService,
+  programId: string,
+): Promise<void> {
+  const rows = await prisma.capacityLedgerEntry.findMany({
+    where: { programId },
+    orderBy: { seq: 'asc' },
+  });
+  let reserved = 0n;
+  for (const row of rows) {
+    reserved += row.reservedDeltaMinor;
+    expect({ seq: row.seq, reservedAfter: row.reservedAfterMinor }).toEqual({
+      seq: row.seq,
+      reservedAfter: reserved,
+    });
+  }
+  expect(await reservedTotal(prisma, programId)).toBe(reserved);
+  const active = await prisma.reservation.aggregate({
+    where: { programId, status: 'ACTIVE' },
+    _sum: { programAmountMinor: true },
+  });
+  expect(active._sum.programAmountMinor ?? 0n).toBe(reserved);
+}
+
+type SnapshotRow = {
+  externalInvoiceId: string;
+  programAmountMinor: string;
+  sourceAmountMinor?: string;
+  sourceCurrency?: string;
+};
 
 function snapshot(input: {
   programId: string;
@@ -405,8 +765,9 @@ function snapshot(input: {
   asOf: Date;
   creditLimitMinor: string;
   limitSequence: string;
-  reservations: { externalInvoiceId: string; programAmountMinor: string }[];
+  reservations: SnapshotRow[];
   eventId?: string;
+  currency?: string;
 }): Record<string, unknown> {
   return {
     eventId: input.eventId ?? randomUUID(),
@@ -416,7 +777,7 @@ function snapshot(input: {
     programId: input.programId,
     payload: {
       asOf: input.asOf.toISOString(),
-      currency: 'USD',
+      currency: input.currency ?? 'USD',
       creditLimitMinor: input.creditLimitMinor,
       limitSequence: input.limitSequence,
       status: 'ACTIVE',

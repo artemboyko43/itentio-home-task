@@ -4,6 +4,7 @@ import {
   convertAcross,
   formatMinor,
   formatRate,
+  impliedRate,
   parseMinor,
 } from './money';
 
@@ -54,6 +55,40 @@ describe('money', () => {
     expect(convertAcross(670_000n, SCALE, jpyUsd, 2, 0)).toBe(1_000_000n);
     expect(convertAcross(1000n, 3_250_000_000_000n, SCALE, 3, 2)).toBe(325n);
     expect(convertAcross(10000n, EUR_USD, SCALE, 2, 2)).toBe(10855n);
+  });
+
+  it('derives the rate a treasury amount implies, on the 12-digit scale', () => {
+    expect(impliedRate(10000n, 2, 10855n, 2)).toEqual({
+      numerator: EUR_USD,
+      denominator: SCALE,
+    });
+    expect(impliedRate(15n, 2, 15n, 2)).toEqual({
+      numerator: SCALE,
+      denominator: SCALE,
+    });
+    expect(impliedRate(1_000_000n, 0, 670_000n, 2)).toEqual({
+      numerator: 6_700_000_000n,
+      denominator: SCALE,
+    });
+    const odd = impliedRate(25000n, 2, 27138n, 2);
+    expect(convertAcross(25000n, odd.numerator, odd.denominator, 2, 2)).toBe(
+      27138n,
+    );
+  });
+
+  it('falls back to an exact fraction when the scaled rate does not fit', () => {
+    expect(impliedRate(1n, 3, 9_000_000_000n, 0)).toEqual({
+      numerator: 9_000_000_000_000n,
+      denominator: 1n,
+    });
+    expect(impliedRate(9_000_000_000_000_000n, 0, 1n, 0)).toEqual({
+      numerator: 1n,
+      denominator: 9_000_000_000_000_000n,
+    });
+    expect(() => impliedRate(1n, 3, 9_000_000_000_000_000_000n, 0)).toThrow(
+      /64-bit/,
+    );
+    expect(() => impliedRate(0n, 2, 1n, 2)).toThrow(/positive/);
   });
 
   it('formats a rate to 12 decimal places, half away from zero', () => {

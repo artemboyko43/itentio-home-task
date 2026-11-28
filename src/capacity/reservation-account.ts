@@ -80,6 +80,16 @@ export async function releaseReservation(
   );
 }
 
+export async function findSavedReply(
+  ctx: AccountContext,
+  input: ReserveInvoice,
+): Promise<StoredResponse | null> {
+  const existing = await ctx.prisma.idempotencyRecord.findUnique({
+    where: { actorSubject_method_path_key: idempotencyWhere(input) },
+  });
+  return existing ? replyFromRecord(existing, input.requestHash) : null;
+}
+
 async function readIdempotentReply(
   ctx: AccountContext,
   input: ReserveInvoice | ReleaseReservation,

@@ -52,7 +52,7 @@ describe('programs (e2e)', () => {
     await app.close();
   });
 
-  it('allows health without a token and rejects missing or bad tokens', async () => {
+  it('keeps liveness open and puts readiness and metrics behind a token', async () => {
     const http = app.getHttpServer() as App;
 
     await request(http)
@@ -60,10 +60,22 @@ describe('programs (e2e)', () => {
       .expect(200)
       .expect({ status: 'ok' });
 
+    for (const path of ['/health/ready', '/metrics']) {
+      const closed = await request(http).get(path).expect(401);
+      expect(closed.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+    }
+
     await request(http)
       .get('/health/ready')
+      .set('Authorization', `Bearer ${token}`)
       .expect(200)
       .expect({ status: 'ok', checks: { database: 'up' } });
+
+    await request(http)
+      .get('/metrics')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200)
+      .expect('content-type', /text\/plain/);
 
     const docs = await request(http).get('/docs-json').expect(200);
     const spec = docs.body as { paths?: Record<string, unknown> };
@@ -84,6 +96,32 @@ describe('programs (e2e)', () => {
       .send(programBody)
       .expect(401);
     expect(bad.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+  });
+
+  it('rejects every /v1 route without a token', async () => {
+    const http = app.getHttpServer() as App;
+    const id = '00000000-0000-4000-8000-000000000001';
+    const routes: ['get' | 'post', string][] = [
+      ['post', '/v1/programs'],
+      ['get', `/v1/programs/${id}`],
+      ['get', `/v1/programs/${id}/availability`],
+      ['post', `/v1/programs/${id}/quote`],
+      ['post', `/v1/programs/${id}/reservations`],
+      ['get', `/v1/programs/${id}/reservations`],
+      ['get', `/v1/programs/${id}/ledger`],
+      ['get', `/v1/reservations/${id}`],
+      ['post', `/v1/reservations/${id}/release`],
+    ];
+
+    for (const [method, path] of routes) {
+      const response = await request(http)[method](path).send({});
+      expect({ method, path, status: response.status }).toEqual({
+        method,
+        path,
+        status: 401,
+      });
+      expect(response.body).toMatchObject({ code: 'UNAUTHENTICATED' });
+    }
   });
 
   it('creates a program and reports availability equal to the limit', async () => {

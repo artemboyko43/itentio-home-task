@@ -59,6 +59,43 @@ export function convertAcross(
   return convert(sourceMinor, numerator, denominator * 10n ** BigInt(-delta));
 }
 
+export function impliedRate(
+  sourceMinor: bigint,
+  sourceExponent: number,
+  programMinor: bigint,
+  programExponent: number,
+): { numerator: bigint; denominator: bigint } {
+  if (sourceMinor <= 0n || programMinor <= 0n) {
+    throw new Error('impliedRate requires positive amounts');
+  }
+  const numerator = programMinor * 10n ** BigInt(sourceExponent);
+  const denominator = sourceMinor * 10n ** BigInt(programExponent);
+  const product = numerator * RATE_SCALE;
+  let scaled = product / denominator;
+  if ((product % denominator) * 2n >= denominator) {
+    scaled += 1n;
+  }
+  if (scaled > 0n && scaled <= MAX_MINOR) {
+    return { numerator: scaled, denominator: RATE_SCALE };
+  }
+  const divisor = gcd(numerator, denominator);
+  const exactNumerator = numerator / divisor;
+  const exactDenominator = denominator / divisor;
+  if (exactNumerator > MAX_MINOR || exactDenominator > MAX_MINOR) {
+    throw new Error('Implied FX rate does not fit a signed 64-bit fraction');
+  }
+  return { numerator: exactNumerator, denominator: exactDenominator };
+}
+
+function gcd(left: bigint, right: bigint): bigint {
+  let a = left;
+  let b = right;
+  while (b !== 0n) {
+    [a, b] = [b, a % b];
+  }
+  return a;
+}
+
 export function formatRate(numerator: bigint, denominator: bigint): string {
   if (numerator <= 0n || denominator <= 0n) {
     throw new Error('formatRate requires a positive rational');
